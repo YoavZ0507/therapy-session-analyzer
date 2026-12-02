@@ -1,0 +1,123 @@
+"""RabbitMQ connection, durable queue declaration, publishing, and retry-aware consumption."""
+
+from __future__ import annotations
+
+import logging
+import os
+import time
+from typing import Callable, Type, TypeVar
+
+import pika
+from pika.adapters.blocking_connection import BlockingChannel
+from pydantic import BaseModel
+
+from shared.schemas import ALL_QUEUES
+
+logger = logging.getLogger(__name__)
+ModelT = TypeVar("ModelT", bound=BaseModel)
+
+
+def get_connection_parameters() -> pika.ConnectionParameters:
+    """Build RabbitMQ ConnectionParameters from environment variables."""
+    host = os.getenv("RABBITMQ_HOST", "rabbitmq")
+    port = int(os.getenv("RABBITMQ_PORT", "5672"))
+    user = os.getenv("RABBITMQ_USER", "guest")
+    password = os.getenv("RABBITMQ_PASS", "guest")
+    credentials = pika.PlainCredentials(user, password)
+    return pika.ConnectionParameters(
+        host=host,
+        port=port,
+        credentials=credentials,
+        heartbeat=60,
+        blocked_connection_timeout=300,
+    )
+
+
+def connect_with_retry(max_attempts: int = 15, delay_seconds: float = 2.0) -> pika.BlockingConnection:
+    """Connect to RabbitMQ with simple fixed-delay retries during container startup."""
+    params = get_connection_parameters()
+    last_error: Exception | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return pika.BlockingConnection(params)
+        except Exception as exc:  # noqa: BLE001 - retry across transient socket/AMQP startup errors
+            last_error = exc
+            logger.warning("RabbitMQ connection attempt %s/%s failed: %s", attempt, max_attempts, exc)
+            time.sleep(delay_seconds)
+    raise RuntimeError(f"Could not connect to RabbitMQ after {max_attempts} attempts") from last_error
+
+
+def declare_queues(channel: BlockingChannel) -> None:
+    """Declare all system queues as durable so messages survive broker/worker restarts."""
+    for queue_name in ALL_QUEUES:
+        channel.queue_declare(queue=queue_name, durable=True)
+
+
+def publish_message(
+    queue_name: str,
+    message: BaseModel,
+    *,
+    headers: dict[str, int | str] | None = None,
+    channel: BlockingChannel | None = None,
+) -> None:
+    """Publish a Pydantic model as a persistent JSON message to a durable queue."""
+    owns_connection = channel is None
+    connection = None
+    if channel is None:
+        connection = connect_with_retry()
+        channel = connection.channel()
+        declare_queues(channel)
+
+    try:
+        channel.basic_publish(
+            exchange="",
+            routing_key=queue_name,
+            body=message.model_dump_json().encode("utf-8"),
+            properties=pika.BasicProperties(
+                delivery_mode=pika.DeliveryMode.Persistent,
+                content_type="application/json",
+                headers=headers or {},
+            ),
+        )
+    finally:
+        if owns_connection and connection is not None and connection.is_open:
+            connection.close()
+
+
+def consume_queue(
+    queue_name: str,
+    model_cls: Type[ModelT],
+    handler: Callable[[ModelT], None],
+    *,
+    on_permanent_failure: Callable[[ModelT | None, bytes, Exception], None] | None = None,
+    max_retries: int = 3,
+) -> None:
+    """Consume messages with prefetch=1, manual ack, and bounded header-based retries."""
+    connection = connect_with_retry()
+    channel = connection.channel()
+    declare_queues(channel)
+    channel.basic_qos(prefetch_count=1)
+
+    def _callback(ch: BlockingChannel, method, properties, body: bytes) -> None:
+        parsed: ModelT | None = None
+        retries = int((properties.headers or {}).get("x-retries", 0))
+        try:
+            parsed = model_cls.model_validate_json(body)
+            handler(parsed)
+            ch.basic_ack(delivery_tag=method.delivery_tag)
+        except Exception as exc:  # noqa: BLE001 - worker loop must classify retry vs permanent failure
+            logger.exception("Error processing message on %s (attempt %s)", queue_name, retries + 1)
+            if parsed is not None and retries + 1 < max_retries:
+                publish_message(
+                    queue_name,
+                    parsed,
+                    headers={"x-retries": retries + 1},
+                    channel=ch,
+                )
+            elif on_permanent_failure is not None:
+                on_permanent_failure(parsed, body, exc)
+            ch.basic_ack(delivery_tag=method.delivery_tag)
+
+    channel.basic_consume(queue=queue_name, on_message_callback=_callback, auto_ack=False)
+    logger.info("Listening on queue '%s'", queue_name)
+    channel.start_consuming()
