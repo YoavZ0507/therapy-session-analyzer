@@ -1,0 +1,61 @@
+{
+  "shared_topic": "work_and_daily_functioning",
+  "excerpts": [
+    {
+      "session_id": "session_1_alex_gad",
+      "title": "CBT Therapy Session for Anxiety: First Session | 1 of 4 (Alex)",
+      "youtube_url": "https://www.youtube.com/watch?v=t944EQAYiIw",
+      "start_time": "04:58",
+      "start_seconds": 298,
+      "duration": "04:13",
+      "duration_seconds": 253,
+      "end_time": "09:11",
+      "input_type": "media",
+      "playback_mode": "storage",
+      "shared_topic": "work_and_daily_functioning",
+      "notes": "Secondary school teacher discussing job stress, family pressure, and severe sleep deprivation (3-4 hours/night) affecting work and daily functioning."
+    },
+    {
+      "session_id": "session_2_hannah_social_anxiety",
+      "title": "Case study clinical example: First session with a client with symptoms of social anxiety (Hannah)",
+      "youtube_url": "https://www.youtube.com/watch?v=XH2tF8oB3cw",
+      "start_time": "02:30",
+      "start_seconds": 150,
+      "duration": "04:00",
+      "duration_seconds": 240,
+      "end_time": "06:30",
+      "input_type": "media",
+      "playback_mode": "storage",
+      "shared_topic": "work_and_daily_functioning",
+      "notes": "Freelance photographer describing loving photography (positive) while turning down work and avoiding invitations due to social anxiety."
+    },
+    {
+      "session_id": "session_3_depression_cbt",
+      "title": "Case study clinical example CBT: First session with a client with symptoms of depression",
+      "youtube_url": "https://www.youtube.com/watch?v=7LD8iC4NqXM",
+      "start_time": "03:40",
+      "start_seconds": 220,
+      "duration": "04:33",
+      "duration_seconds": 273,
+      "end_time": "08:13",
+      "input_type": "transcript",
+      "playback_mode": "youtube",
+      "shared_topic": "work_and_daily_functioning",
+      "notes": "Client discussing taking time out from medical school, reviewing a restaurant job shift, self-criticism, and shifting perspective when examining evidence.",
+      "turns_schema_example": [
+        {
+          "speaker": "therapist",
+          "start_time": 0.0,
+          "end_time": 0.0,
+          "text": ""
+        },
+        {
+          "speaker": "client",
+          "start_time": 0.0,
+          "end_time": 0.0,
+          "text": ""
+        }
+      ]
+    }
+  ]
+}
