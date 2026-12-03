@@ -8,7 +8,17 @@ from botocore.exceptions import ClientError
 from analysis_worker.jobs import process_analysis_job
 from analysis_worker.llm import MockAnalysisModel
 from shared.s3 import S3Storage
-from shared.schemas import QUEUE_JOB_EVENTS, AnalysisJobMessage, JobEventMessage, JobStage, JobStatus
+from shared.schemas import (
+    QUEUE_JOB_EVENTS,
+    QUEUE_MEDIA_JOBS,
+    AnalysisJobMessage,
+    JobEventMessage,
+    JobStage,
+    JobStatus,
+    MediaJobMessage,
+    QuoteClipRequest,
+    SourceType,
+)
 
 JOB = AnalysisJobMessage(
     job_id="job-1", transcript_key="transcripts/job-1.json", source_type="transcript",
@@ -139,3 +149,28 @@ def test_cached_result_must_belong_to_the_same_job(storage_with_transcript):
 
     assert objects[RESULT_KEY]["job_id"] == JOB.job_id
     storage.put_json.assert_called_once()
+
+
+def test_media_analysis_retries_clip_dispatch_without_reanalyzing_or_finishing(storage_with_transcript):
+    storage, objects = storage_with_transcript
+    job = JOB.model_copy(update={"source_type": SourceType.MEDIA, "audio_key": "audio/job-1.wav"})
+    model = Mock(wraps=MockAnalysisModel())
+    publish = Mock(side_effect=[None, None, ConnectionError("Media queue unavailable"), None, None])
+
+    with pytest.raises(ConnectionError, match="Media queue unavailable"):
+        process_analysis_job(job, storage, publish, model)
+    process_analysis_job(job, storage, publish, model)
+
+    expected_clip_job = MediaJobMessage(
+        job_id=job.job_id, action="clip_quotes", media_key="audio/job-1.wav", result_key=RESULT_KEY,
+        quote_clips=[QuoteClipRequest(quote_id="quote-1", start_time=2, end_time=5)],
+    )
+    assert publish.call_args_list[2].args == publish.call_args_list[4].args == (QUEUE_MEDIA_JOBS, expected_clip_job)
+    assert [entry.args[1].stage for entry in publish.call_args_list if entry.args[0] == QUEUE_JOB_EVENTS] == [
+        JobStage.ANALYZING, JobStage.CLIPPING_QUOTES, JobStage.CLIPPING_QUOTES,
+    ]
+    playback = {"type": "audio_clip", "url": "/sessions/job-1/quotes/quote-1"}
+    assert objects[RESULT_KEY]["findings"][0]["evidence"][0]["playback"] == playback
+    assert objects[RESULT_KEY]["follow_up_questions"][0]["evidence"][0]["playback"] == playback
+    storage.put_json.assert_called_once()
+    model.propose.assert_called_once()

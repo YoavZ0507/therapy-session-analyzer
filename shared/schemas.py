@@ -94,6 +94,7 @@ class MediaJobMessage(BaseModel):
     start_seconds: float = Field(default=0.0, ge=0.0)
     duration_seconds: Optional[float] = Field(default=None, gt=0.0)
     quote_clips: list[QuoteClipRequest] = Field(default_factory=list)
+    result_key: str | None = None
 
 
 class TranscribeJobMessage(BaseModel):

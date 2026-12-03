@@ -1,5 +1,6 @@
 """SQLite persistence for submitted jobs."""
 
+import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -38,6 +39,7 @@ def initialize(path: Path) -> None:
                 transcript_key TEXT,
                 result_key TEXT,
                 audio_key TEXT,
+                quote_clips TEXT,
                 role_map TEXT,
                 role_dispatch_until REAL,
                 roles_dispatched INTEGER NOT NULL DEFAULT 0,
@@ -48,6 +50,7 @@ def initialize(path: Path) -> None:
         additions = {
             "result_key": "TEXT",
             "audio_key": "TEXT",
+            "quote_clips": "TEXT",
             "role_map": "TEXT",
             "role_dispatch_until": "REAL",
             "roles_dispatched": "INTEGER NOT NULL DEFAULT 0",
@@ -100,9 +103,19 @@ def apply_job_event(path: Path, event: JobEventMessage) -> None:
     transcript_key = event.data.get("transcript_key")
     result_key = event.data.get("result_key")
     audio_key = event.data.get("audio_key")
+    quote_clips = event.data.get("quote_clips") if event.stage == JobStage.COMPLETED else None
     for key in (transcript_key, result_key, audio_key):
         if key is not None and (not isinstance(key, str) or not key.strip()):
             raise ValueError("Job event storage keys must be non-empty strings.")
+    if quote_clips is not None and (
+        not isinstance(quote_clips, dict)
+        or any(
+            not isinstance(key, str) or not key.strip() or not isinstance(value, str) or not value.strip()
+            for key, value in quote_clips.items()
+        )
+    ):
+        raise ValueError("Completed quote clips must map quote IDs to storage keys.")
+    quote_clips_json = json.dumps(quote_clips) if quote_clips is not None else None
 
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -123,10 +136,14 @@ def apply_job_event(path: Path, event: JobEventMessage) -> None:
             SET stage = ?, status = ?, error = ?,
                 transcript_key = COALESCE(transcript_key, ?),
                 result_key = COALESCE(result_key, ?),
-                audio_key = COALESCE(audio_key, ?)
+                audio_key = COALESCE(audio_key, ?),
+                quote_clips = COALESCE(quote_clips, ?)
             WHERE job_id = ?
             """,
-            (next_stage.value, event.status.value, error, transcript_key, result_key, audio_key, event.job_id),
+            (
+                next_stage.value, event.status.value, error, transcript_key, result_key, audio_key,
+                quote_clips_json, event.job_id,
+            ),
         )
 
 
@@ -163,7 +180,7 @@ def get_artifact_references(path: Path, owner_id: str, job_id: str) -> sqlite3.R
     with closing(sqlite3.connect(path)) as connection:
         connection.row_factory = sqlite3.Row
         return connection.execute(
-            "SELECT stage, transcript_key, result_key FROM jobs WHERE owner_id = ? AND job_id = ?",
+            "SELECT stage, transcript_key, result_key, quote_clips FROM jobs WHERE owner_id = ? AND job_id = ?",
             (owner_id, job_id),
         ).fetchone()
 

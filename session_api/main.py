@@ -11,7 +11,7 @@ from threading import Event, Thread
 from typing import Annotated
 
 from botocore.exceptions import BotoCoreError, ClientError
-from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request, Response
 from pydantic import JsonValue, TypeAdapter
 from starlette.concurrency import run_in_threadpool
 
@@ -130,6 +130,28 @@ def create_app(
         except (BotoCoreError, ClientError, OSError, ValueError) as exc:
             logger.warning("Could not read analysis result for job %s (%s)", job_id, type(exc).__name__)
             raise HTTPException(502, "Could not retrieve the stored analysis result.") from exc
+
+    @app.get(
+        "/sessions/{job_id}/quotes/{quote_id}",
+        response_class=Response,
+        responses={200: {"content": {"audio/wav": {}}}},
+    )
+    def get_quote_clip(job_id: str, quote_id: str, owner_id: OwnerId) -> Response:
+        reference = db.get_artifact_references(db_path, owner_id, job_id)
+        if reference is None:
+            raise HTTPException(404, "Session not found.")
+        if reference["stage"] != JobStage.COMPLETED or reference["result_key"] is None:
+            raise HTTPException(409, "Analysis result is not available.")
+        clips = json.loads(reference["quote_clips"] or "{}")
+        clip_key = clips.get(quote_id)
+        if clip_key is None:
+            raise HTTPException(404, "Quote clip not found.")
+        try:
+            audio = storage_factory().get_bytes(clip_key)
+        except (BotoCoreError, ClientError, OSError) as exc:
+            logger.warning("Could not read quote clip for job %s (%s)", job_id, type(exc).__name__)
+            raise HTTPException(502, "Could not retrieve the stored quote clip.") from exc
+        return Response(content=audio, media_type="audio/wav", headers={"Cache-Control": "private, no-store"})
 
     @app.post("/sessions/{job_id}/roles", status_code=202, response_model_exclude_none=True)
     def confirm_session_roles(job_id: str, owner_id: OwnerId, confirmation: RoleConfirmation) -> SessionStatus:

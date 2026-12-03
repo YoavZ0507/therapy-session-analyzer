@@ -41,12 +41,17 @@ class YouTubePlayback(BaseModel):
     url: str
 
 
+class AudioClipPlayback(BaseModel):
+    type: Literal["audio_clip"] = "audio_clip"
+    url: str
+
+
 class VerifiedQuote(BaseModel):
     turn_id: str
     text: str
     start_time: Seconds
     end_time: Seconds
-    playback: YouTubePlayback | None = None
+    playback: YouTubePlayback | AudioClipPlayback | None = None
 
 
 class Finding(BaseModel):

@@ -5,6 +5,7 @@ from functools import partial
 
 from botocore.exceptions import BotoCoreError, ClientError
 from dotenv import load_dotenv
+from pydantic import BaseModel
 
 from shared.mq import consume_queue, publish_message
 from shared.s3 import S3Storage
@@ -20,9 +21,9 @@ class EventPublicationError(RuntimeError):
     """The broker did not confirm a progress or terminal event."""
 
 
-def _publish_event(queue_name: str, event: JobEventMessage) -> None:
+def _publish_event(queue_name: str, message: BaseModel) -> None:
     try:
-        publish_message(queue_name, event, confirm_delivery=True)
+        publish_message(queue_name, message, confirm_delivery=True)
     except Exception as exc:
         raise EventPublicationError("Could not confirm the analysis event.") from exc
 
