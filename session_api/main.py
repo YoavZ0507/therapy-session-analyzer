@@ -1,4 +1,4 @@
-"""FastAPI entry point for session submission and status."""
+"""FastAPI entry point for session submission, status, and artifacts."""
 
 import json
 import logging
@@ -12,12 +12,12 @@ from typing import Annotated
 
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request
-from pydantic import TypeAdapter
+from pydantic import JsonValue, TypeAdapter
 from starlette.concurrency import run_in_threadpool
 
 from shared.mq import publish_message
 from shared.s3 import S3Storage
-from shared.schemas import Turn
+from shared.schemas import JobStage, Turn
 
 from . import db
 from .events_consumer import consume_job_events
@@ -26,6 +26,7 @@ from .submission import Publisher, submit_sessions
 
 logger = logging.getLogger(__name__)
 transcript_adapter = TypeAdapter(list[Turn])
+result_adapter = TypeAdapter(dict[str, JsonValue])
 
 
 async def read_owner_id(value: Annotated[str, Header(alias="X-Owner-ID", min_length=1)]) -> str:
@@ -100,7 +101,7 @@ def create_app(
 
     @app.get("/sessions/{job_id}/transcript")
     def get_transcript(job_id: str, owner_id: OwnerId) -> list[Turn]:
-        reference = db.get_transcript_reference(db_path, owner_id, job_id)
+        reference = db.get_artifact_references(db_path, owner_id, job_id)
         if reference is None:
             raise HTTPException(404, "Session not found.")
         transcript_key = reference["transcript_key"]
@@ -113,6 +114,22 @@ def create_app(
         except (BotoCoreError, ClientError, OSError, ValueError) as exc:
             logger.warning("Could not read transcript for job %s (%s)", job_id, type(exc).__name__)
             raise HTTPException(502, "Could not retrieve the stored transcript.") from exc
+
+    @app.get("/sessions/{job_id}/result")
+    def get_result(job_id: str, owner_id: OwnerId) -> dict[str, JsonValue]:
+        reference = db.get_artifact_references(db_path, owner_id, job_id)
+        if reference is None:
+            raise HTTPException(404, "Session not found.")
+        result_key = reference["result_key"]
+        if reference["stage"] != JobStage.COMPLETED or result_key is None:
+            raise HTTPException(409, "Analysis result is not available.")
+
+        try:
+            result = storage_factory().get_json(result_key)
+            return result_adapter.validate_python(result)
+        except (BotoCoreError, ClientError, OSError, ValueError) as exc:
+            logger.warning("Could not read analysis result for job %s (%s)", job_id, type(exc).__name__)
+            raise HTTPException(502, "Could not retrieve the stored analysis result.") from exc
 
     return app
 

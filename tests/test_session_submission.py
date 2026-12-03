@@ -415,6 +415,79 @@ def test_transcript_storage_errors_return_bad_gateway(setup_api, invalid_content
     assert response.json() == {"detail": "Could not retrieve the stored transcript."}
 
 
+def test_result_is_available_only_to_the_owner_after_completion(setup_api):
+    client, db_path, storage, _ = setup_api
+    submission = post_sessions(client, [TRANSCRIPT])
+    assert submission.status_code == 202
+    job_id = submission.json()[0]["job_id"]
+    url = f"/sessions/{job_id}/result"
+    result_key = f"results/{job_id}.json"
+
+    waiting = client.get(url, headers=OWNER_HEADER)
+    assert waiting.status_code == 409
+    assert waiting.json() == {"detail": "Analysis result is not available."}
+
+    apply_job_event(
+        db_path,
+        JobEventMessage(
+            job_id=job_id, stage=JobStage.ANALYZING, status=JobStatus.RUNNING,
+            data={"result_key": result_key},
+        ),
+    )
+    assert client.get(url, headers=OWNER_HEADER).status_code == 409
+
+    apply_job_event(
+        db_path,
+        JobEventMessage(
+            job_id=job_id, stage=JobStage.COMPLETED, status=JobStatus.FINISHED,
+            data={"result_key": result_key},
+        ),
+    )
+    other_owner = client.get(url, headers={"X-Owner-ID": "reviewer-2"})
+    unknown = client.get("/sessions/unknown/result", headers=OWNER_HEADER)
+    assert other_owner.status_code == unknown.status_code == 404
+    assert other_owner.json() == unknown.json() == {"detail": "Session not found."}
+    storage.get_json.assert_not_called()
+
+    result = {"findings": [{"topic": "Work", "turn_id": "t2"}], "follow_up_questions": ["What changed?"]}
+    storage.get_json.return_value = result
+    response = client.get(url, headers=OWNER_HEADER)
+    assert response.status_code == 200
+    assert response.json() == result
+    storage.get_json.assert_called_once_with(result_key)
+
+
+@pytest.mark.parametrize("problem", ["missing_key", "missing_object", "invalid_content"])
+def test_completed_job_result_errors(setup_api, problem):
+    client, db_path, storage, _ = setup_api
+    submission = post_sessions(client, [TRANSCRIPT])
+    assert submission.status_code == 202
+    job_id = submission.json()[0]["job_id"]
+    result_key = f"results/{job_id}.json"
+    apply_job_event(
+        db_path,
+        JobEventMessage(
+            job_id=job_id, stage=JobStage.COMPLETED, status=JobStatus.FINISHED,
+            data={} if problem == "missing_key" else {"result_key": result_key},
+        ),
+    )
+    if problem == "missing_object":
+        storage.get_json.side_effect = ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+    elif problem == "invalid_content":
+        storage.get_json.return_value = ["a result must be a JSON object"]
+
+    response = client.get(f"/sessions/{job_id}/result", headers=OWNER_HEADER)
+
+    if problem == "missing_key":
+        assert response.status_code == 409
+        assert response.json() == {"detail": "Analysis result is not available."}
+        storage.get_json.assert_not_called()
+    else:
+        assert response.status_code == 502
+        assert response.json() == {"detail": "Could not retrieve the stored analysis result."}
+        storage.get_json.assert_called_once_with(result_key)
+
+
 def test_queue_publisher_requires_broker_confirmation_for_submissions(monkeypatch):
     connection = Mock()
     channel = connection.channel.return_value
