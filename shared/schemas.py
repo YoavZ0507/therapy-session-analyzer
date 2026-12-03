@@ -65,8 +65,8 @@ class Turn(BaseModel):
     id: str
     speaker: str
     text: str
-    start_time: float = Field(ge=0.0)
-    end_time: float = Field(ge=0.0)
+    start_time: float = Field(ge=0.0, allow_inf_nan=False)
+    end_time: float = Field(ge=0.0, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def validate_time_range(self) -> "Turn":

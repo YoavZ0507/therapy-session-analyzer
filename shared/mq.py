@@ -59,20 +59,22 @@ def publish_message(
     *,
     headers: dict[str, int | str] | None = None,
     channel: BlockingChannel | None = None,
+    confirm_delivery: bool = False,
 ) -> None:
     """Publish a Pydantic model as a persistent JSON message to a durable queue."""
-    owns_connection = channel is None
     connection = None
-    if channel is None:
-        connection = connect_with_retry()
-        channel = connection.channel()
-        declare_queues(channel)
-
     try:
+        if channel is None:
+            connection = connect_with_retry()
+            channel = connection.channel()
+            declare_queues(channel)
+        if confirm_delivery:
+            channel.confirm_delivery()
         channel.basic_publish(
             exchange="",
             routing_key=queue_name,
             body=message.model_dump_json().encode("utf-8"),
+            mandatory=confirm_delivery,
             properties=pika.BasicProperties(
                 delivery_mode=pika.DeliveryMode.Persistent,
                 content_type="application/json",
@@ -80,8 +82,11 @@ def publish_message(
             ),
         )
     finally:
-        if owns_connection and connection is not None and connection.is_open:
-            connection.close()
+        if connection is not None and connection.is_open:
+            try:
+                connection.close()
+            except pika.exceptions.AMQPError:
+                logger.warning("Could not close RabbitMQ publisher connection", exc_info=True)
 
 
 def consume_queue(

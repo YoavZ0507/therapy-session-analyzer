@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any
+from typing import Any, BinaryIO
 
 import boto3
 from botocore.client import BaseClient
@@ -44,6 +44,11 @@ class S3Storage:
         self.ensure_bucket()
         self.client.upload_file(local_path, self.bucket, key)
         return key
+
+    def upload_fileobj(self, file: BinaryIO, key: str) -> None:
+        """Stream an open upload to S3."""
+        self.ensure_bucket()
+        self.client.upload_fileobj(file, self.bucket, key)
 
     def download_file(self, key: str, local_path: str) -> str:
         """Download an S3 object to local_path and return local_path."""

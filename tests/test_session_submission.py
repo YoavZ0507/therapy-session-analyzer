@@ -1,0 +1,231 @@
+"""Exercise the real multipart route and SQLite with local transport doubles."""
+
+import json
+import sqlite3
+from contextlib import closing
+from unittest.mock import Mock
+
+import pika
+import pytest
+from fastapi.testclient import TestClient
+
+from session_api.main import create_app
+from shared import mq, s3
+from shared.s3 import S3Storage
+from shared.schemas import (
+    QUEUE_ANALYSIS_JOBS,
+    QUEUE_MEDIA_JOBS,
+    AnalysisJobMessage,
+    MediaJobMessage,
+)
+
+OWNER_HEADER = {"X-Owner-ID": "reviewer-1"}
+MEDIA = {
+    "title": "Full recording",
+    "source_type": "media",
+    "media_kind": "full",
+    "file_field": "recording",
+    "start_seconds": 120,
+    "duration_seconds": 30,
+}
+TRANSCRIPT = {
+    "title": "Uploaded turns",
+    "source_type": "transcript",
+    "youtube_url": "https://www.youtube.com/watch?v=7LD8iC4NqXM",
+    "excerpt_start_seconds": 220,
+    "turns": [
+        {"id": "t1", "speaker": "Speaker 0", "text": "How was work?", "start_time": 0, "end_time": 2},
+        {"id": "t2", "speaker": "Speaker 1", "text": "I felt good.", "start_time": 2, "end_time": 4},
+    ],
+    "role_map": {"Speaker 0": "therapist", "Speaker 1": "client"},
+}
+
+
+@pytest.fixture
+def setup_api(tmp_path):
+    db_path = tmp_path / "jobs.sqlite"
+    storage = Mock(spec=S3Storage)
+    publish = Mock()
+    app = create_app(db_path, storage_factory=lambda: storage, publish=publish)
+    with TestClient(app) as client:
+        yield client, db_path, storage, publish
+
+
+def post_sessions(client, items, *files):
+    return client.post(
+        "/sessions",
+        headers=OWNER_HEADER,
+        files=[("sessions", (None, json.dumps(items))), *files],
+    )
+
+
+def read_jobs(db_path):
+    with closing(sqlite3.connect(db_path)) as connection:
+        connection.row_factory = sqlite3.Row
+        return {row["job_id"]: dict(row) for row in connection.execute("SELECT * FROM jobs")}
+
+
+def test_mixed_batch_routes_valid_items_and_identifies_missing_attachment(tmp_path, monkeypatch):
+    db_path = tmp_path / "jobs.sqlite"
+    s3_client = Mock()
+    connection = Mock()
+    channel = connection.channel.return_value
+    monkeypatch.setattr(s3.boto3, "client", lambda *args, **kwargs: s3_client)
+    monkeypatch.setattr(mq, "connect_with_retry", lambda: connection)
+    uploaded = {}
+    published = []
+
+    def upload_file(file, _bucket, key):
+        uploaded[key] = file.read()
+
+    def put_object(*, Key, Body, **_kwargs):
+        uploaded[Key] = Body
+
+    def publish(*, routing_key, body, properties, mandatory, **_kwargs):
+        job = json.loads(body)
+        key = job.get("media_key") or job["transcript_key"]
+        row = read_jobs(db_path)[job["job_id"]]
+        published.append((routing_key, job, row, uploaded[key], properties, mandatory))
+
+    s3_client.upload_fileobj.side_effect = upload_file
+    s3_client.put_object.side_effect = put_object
+    channel.basic_publish.side_effect = publish
+    missing_clip = {**MEDIA, "title": "Missing clip", "media_kind": "clip", "file_field": "clip"}
+    missing_clip.pop("start_seconds")
+    missing_clip.pop("duration_seconds")
+    with TestClient(create_app(db_path)) as client:
+        response = post_sessions(
+            client, [MEDIA, TRANSCRIPT, missing_clip], ("recording", ("video.mp4", b"sample", "video/mp4"))
+        )
+
+    assert response.status_code == 202
+    media, transcript, missing = response.json()
+    assert (media["index"], media["status"], media["stage"]) == (0, "waiting", "queued_media")
+    assert (transcript["index"], transcript["status"], transcript["stage"]) == (1, "waiting", "queued_analysis")
+    assert set(missing) == {"index", "title", "error"}
+    assert missing["index"] == 2
+    assert missing["title"] == "Missing clip"
+    assert "pre-cut clip" in missing["error"] and "'clip'" in missing["error"]
+
+    media_call, analysis_call = published
+    media_queue, media_body, media_row, stored_media, media_properties, media_mandatory = media_call
+    analysis_queue, analysis_body, transcript_row, stored_transcript, analysis_properties, analysis_mandatory = (
+        analysis_call
+    )
+    assert media_queue == QUEUE_MEDIA_JOBS
+    assert MediaJobMessage.model_validate(media_body) == MediaJobMessage(
+        job_id=media["job_id"], media_key=f"raw/{media['job_id']}/media",
+        media_kind="full", start_seconds=120, duration_seconds=30,
+    )
+    assert analysis_queue == QUEUE_ANALYSIS_JOBS
+    assert AnalysisJobMessage.model_validate(analysis_body) == AnalysisJobMessage(
+        job_id=transcript["job_id"], transcript_key=f"transcripts/{transcript['job_id']}.json",
+        source_type="transcript", role_map=TRANSCRIPT["role_map"],
+        youtube_url=TRANSCRIPT["youtube_url"], excerpt_start_seconds=220,
+    )
+    assert stored_media == b"sample"
+    assert json.loads(stored_transcript) == TRANSCRIPT["turns"]
+    assert media_row["media_key"] == media_body["media_key"]
+    assert media_row["owner_id"] == "reviewer-1"
+    assert transcript_row["transcript_key"] == analysis_body["transcript_key"]
+    assert set(read_jobs(db_path)) == {media["job_id"], transcript["job_id"]}
+    assert set(uploaded) == {media_body["media_key"], analysis_body["transcript_key"]}
+    assert media_properties.delivery_mode == analysis_properties.delivery_mode == pika.DeliveryMode.Persistent
+    assert media_mandatory and analysis_mandatory
+    assert channel.confirm_delivery.call_count == 2
+
+
+def test_single_clip_queues_without_cutting_times(setup_api):
+    client, _, _, publish = setup_api
+    clip = {"title": "Clip", "source_type": "media", "media_kind": "clip", "file_field": "clip"}
+    response = post_sessions(client, [clip], ("clip", ("clip.mp4", b"sample", "video/mp4")))
+
+    assert response.status_code == 202
+    result, = response.json()
+    queue, message = publish.call_args.args
+    assert queue == QUEUE_MEDIA_JOBS
+    assert message.job_id == result["job_id"]
+    assert message.media_kind == "clip"
+    assert message.start_seconds == 0
+    assert message.duration_seconds is None
+
+
+def test_single_transcript_infers_explicit_speaker_roles(setup_api):
+    client, _, _, publish = setup_api
+    item = {**TRANSCRIPT, "turns": [{**TRANSCRIPT["turns"][1], "speaker": "client"}]}
+    item.pop("role_map")
+    response = post_sessions(client, [item])
+
+    assert response.status_code == 202
+    assert response.json()[0]["stage"] == "queued_analysis"
+    queue, message = publish.call_args.args
+    assert queue == QUEUE_ANALYSIS_JOBS
+    assert message.role_map == {"client": "client"}
+
+
+def test_publish_failure_is_persisted_without_stopping_batch(setup_api):
+    client, db_path, _, publish = setup_api
+    publish.side_effect = [pika.exceptions.UnroutableError([]), None]
+    other_excerpt = {**TRANSCRIPT, "title": "Second excerpt", "excerpt_start_seconds": 320}
+    response = post_sessions(client, [TRANSCRIPT, other_excerpt])
+
+    assert response.status_code == 202
+    failed, accepted = response.json()
+    assert failed["stage"] == failed["status"] == "failed"
+    assert "Could not confirm" in failed["error"]
+    assert accepted["status"] == "waiting"
+    assert failed["job_id"] != accepted["job_id"]
+    rows = read_jobs(db_path)
+    assert rows[failed["job_id"]]["status"] == "failed"
+    assert rows[failed["job_id"]]["error"] == failed["error"]
+    assert rows[accepted["job_id"]]["stage"] == "queued_analysis"
+
+
+def test_storage_failure_does_not_create_job_or_publish(setup_api):
+    client, db_path, storage, publish = setup_api
+    storage.put_json.side_effect = OSError("S3 unavailable")
+    response = post_sessions(client, [TRANSCRIPT])
+
+    assert response.status_code == 202
+    result, = response.json()
+    assert "Could not store" in result["error"]
+    assert "job_id" not in result
+    assert read_jobs(db_path) == {}
+    publish.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("item", "error"),
+    [
+        ({**MEDIA, "duration_seconds": None}, "Full media requires"),
+        ({**TRANSCRIPT, "role_map": {"Speaker 0": "therapist"}}, "role_map for each speaker"),
+        ({**TRANSCRIPT, "turns": [{**TRANSCRIPT["turns"][0], "end_time": -1}]}, "end_time"),
+    ],
+)
+def test_invalid_item_does_not_store_or_publish(setup_api, item, error):
+    client, db_path, storage, publish = setup_api
+    response = post_sessions(client, [item])
+
+    assert response.status_code == 202
+    result, = response.json()
+    assert error in result["error"]
+    assert "job_id" not in result
+    assert read_jobs(db_path) == {}
+    assert storage.mock_calls == []
+    publish.assert_not_called()
+
+
+def test_queue_publisher_requires_broker_confirmation_for_submissions(monkeypatch):
+    connection = Mock()
+    channel = connection.channel.return_value
+    monkeypatch.setattr(mq, "connect_with_retry", lambda: connection)
+    channel.basic_publish.side_effect = pika.exceptions.UnroutableError([])
+    message = MediaJobMessage(job_id="job-1", media_key="raw/job-1/media")
+
+    with pytest.raises(pika.exceptions.UnroutableError):
+        mq.publish_message(QUEUE_MEDIA_JOBS, message, confirm_delivery=True)
+
+    channel.confirm_delivery.assert_called_once_with()
+    assert channel.basic_publish.call_args.kwargs["mandatory"] is True
+    assert channel.basic_publish.call_args.kwargs["routing_key"] == QUEUE_MEDIA_JOBS
+    connection.close.assert_called_once_with()
