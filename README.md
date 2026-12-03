@@ -4,7 +4,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 
 ## Project status
 
-**Milestone 2 is in progress.** The Session API and Analysis Worker steps are complete for the mock-backed transcript flow. An automated test verifies that an uploaded transcript reaches a finished result with a verified quote and a timestamped YouTube link. The next task is to **build the FFmpeg Media Worker**.
+**Milestone 2 is in progress.** The Session API and Analysis Worker steps are complete for the mock-backed transcript flow. The Media Worker has an FFmpeg interface for audio extraction. The next task is to **handle one media preparation job and test storage and transcription dispatch with mocks**.
 
 | Step | Scope | Status |
 |---|---|---|
@@ -12,7 +12,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 | 1 | Set up RabbitMQ, SeaweedFS, and shared message models. | Implemented. Live infrastructure tests are pending. |
 | 2 | Build the Session API and SQLite persistence. | Complete. An automated test covers media submission, transcript retrieval, speaker-role confirmation, analysis dispatch, and result retrieval under the same job ID. |
 | 3 | Build the Analysis Worker with a mock LLM and verify citations against client turns. | Complete with mocks. The transcript submission-to-result test runs both consumers and checks the stored result, final job status, verified quote, and playback link. |
-| 4 | Build the FFmpeg Media Worker and verify clipping and playback with synthetic media. | Planned |
+| 4 | Build the FFmpeg Media Worker and verify clipping and playback with synthetic media. | In progress. The audio extraction interface is tested with a mock process. Job handling, quote clipping, and FFmpeg verification remain. |
 | 5 | Build the Transcription Worker with mock Deepgram and run all four Python services together in Compose. | Planned |
 | 6 | Connect real Deepgram and LLM providers and demonstrate both input paths in Requestly. | Planned |
 
@@ -30,8 +30,9 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 - Run `python -m analysis_worker` to consume and validate `analysis.jobs` messages. The worker rejects malformed deliveries before processing and acknowledges a valid delivery after its handler returns.
 - Retry a failed analysis attempt with a confirmed replacement delivery, reuse an already stored result, and publish a failure reason if processing attempts are exhausted.
 - Submit a transcript to the API and retrieve a finished result produced by the Analysis Worker with the mock LLM in the automated suite.
+- Build and run a Media Worker audio extraction command through an injectable FFmpeg interface. Tests simulate the process and its file output.
 
-The automated API suite uses real SQLite and mocked RabbitMQ and SeaweedFS connections. The Media and Transcription workers and the complete processing pipeline remain to be built.
+The automated API suite uses real SQLite and mocked RabbitMQ and SeaweedFS connections. The Media Worker job handler, the Transcription Worker, and the complete processing pipeline remain to be built.
 
 ## Service boundaries
 
@@ -111,14 +112,14 @@ The [provider adapter](analysis_worker/llm.py) defaults to `USE_MOCK_LLM=true`. 
 
 ## Verification and maintenance
 
-Latest verification: 64 automated tests passed, including the transcript flow from API submission through the Analysis Worker to result retrieval. The test uses real SQLite, the mock LLM, and simulated RabbitMQ and S3 transports. Live service checks are pending.
+Latest verification: 75 automated tests passed, including FFmpeg command construction for full recordings and pre-cut clips, argument validation, and simulated process failures. Real FFmpeg clipping accuracy and live service checks are pending.
 
 Run the local automated suite from the project root:
 
 ```bash
-python -m pytest -q tests/test_analysis.py tests/test_analysis_consumer.py tests/test_analysis_jobs.py tests/test_analysis_verifier.py tests/test_session_submission.py tests/test_session_events_consumer.py tests/test_schemas.py
+python -m pytest -q tests/test_media_ffmpeg.py tests/test_analysis.py tests/test_analysis_consumer.py tests/test_analysis_jobs.py tests/test_analysis_verifier.py tests/test_session_submission.py tests/test_session_events_consumer.py tests/test_schemas.py
 ```
 
-[API routes](session_api/main.py) · [SQLite persistence](session_api/db.py) · [Event consumer](session_api/events_consumer.py) · [Submission tests](tests/test_session_submission.py)
+[API routes](session_api/main.py) · [SQLite persistence](session_api/db.py) · [Event consumer](session_api/events_consumer.py) · [FFmpeg interface](media_worker/ffmpeg.py) · [Submission tests](tests/test_session_submission.py)
 
 Update the roadmap, current capabilities, verification status, and next task in the same change that advances the project. When a queue, field, file format, or status transition changes, update the affected contracts and tests alongside the implementation.
