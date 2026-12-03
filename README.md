@@ -4,7 +4,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 
 ## Project status
 
-**Milestone 2 is in progress.** The Session API and Analysis Worker steps are complete for the mock-backed transcript flow. Media preparation and quote playback are also connected and tested with mocked FFmpeg and simulated transcription. The next task is to **verify clipping and playback with real FFmpeg and synthetic media**.
+**Milestone 2 is in progress.** The Session API, Analysis Worker, and Media Worker steps are complete. The Transcription Worker has a provider interface and a mock that produces the shared transcript format. The next task is to **handle one transcription job and publish its transcript-ready event**.
 
 | Step | Scope | Status |
 |---|---|---|
@@ -12,8 +12,8 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 | 1 | Set up RabbitMQ, SeaweedFS, and shared message models. | Implemented. Live infrastructure tests are pending. |
 | 2 | Build the Session API and SQLite persistence. | Complete. An automated test covers media submission, transcript retrieval, speaker-role confirmation, analysis dispatch, and result retrieval under the same job ID. |
 | 3 | Build the Analysis Worker with a mock LLM and verify citations against client turns. | Complete with mocks. The transcript submission-to-result test runs both consumers and checks the stored result, final job status, verified quote, and playback link. |
-| 4 | Build the FFmpeg Media Worker and verify clipping and playback with synthetic media. | In progress. Preparation, quote dispatch, and API playback are wired together and tested with mocks. Live FFmpeg verification remains. |
-| 5 | Build the Transcription Worker with mock Deepgram and run all four Python services together in Compose. | Planned |
+| 4 | Build the FFmpeg Media Worker and verify clipping and playback with synthetic media. | Complete. Preparation, quote dispatch, and API playback are tested with mocks. Real FFmpeg checks verified the full-video excerpt and extracted audio, plus an exact WAV quote cut. |
+| 5 | Build the Transcription Worker with mock Deepgram and run all four Python services together in Compose. | In progress. The mock transcriber produces turns compatible with the Analysis Worker. Job handling, queue consumption, and Compose integration remain. |
 | 6 | Connect real Deepgram and LLM providers and demonstrate both input paths in Requestly. | Planned |
 
 ## Current capabilities
@@ -35,6 +35,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 - Cut multiple quote clips from one excerpt WAV and return their object keys. The handler validates the time ranges and quote IDs before accessing storage.
 - Run `python -m media_worker` to consume media preparation and quote-clipping jobs with confirmed publication and bounded retries.
 - Retrieve a quote WAV through the owner-scoped API once the Media Worker has saved all requested clips.
+- Produce a deterministic two-speaker transcript through the mock transcriber and load it with the same schema used by the Analysis Worker.
 
 The automated API suite uses real SQLite and mocked RabbitMQ and SeaweedFS connections. The Transcription Worker and the complete media-to-playback pipeline remain to be built.
 
@@ -75,7 +76,7 @@ Each job keeps its `job_id` throughout processing. The [Pydantic message models]
 | Queue and model | Producer → Consumer | Payload and current behavior |
 |---|---|---|
 | `media.jobs` · `MediaJobMessage` | Session API or Analysis Worker → Media Worker | The API publishes `prepare` with an uploaded file key and any cutting times. The Analysis Worker publishes `clip_quotes` with the prepared audio key in `media_key`, quote IDs and ranges in `quote_clips`, and the saved analysis `result_key`. |
-| `transcribe.jobs` · `TranscribeJobMessage` | Media Worker → Transcription Worker | `job_id` and `audio_key`. The media preparation handler publishes after saving the audio. The Transcription Worker is planned. |
+| `transcribe.jobs` · `TranscribeJobMessage` | Media Worker → Transcription Worker | `job_id` and `audio_key`. The media preparation handler publishes after saving the audio. Transcription job handling and queue consumption are planned. |
 | `analysis.jobs` · `AnalysisJobMessage` | Session API → Analysis Worker | `job_id`, `transcript_key`, `source_type`, and `role_map`, with audio or YouTube metadata as applicable. The API publishes for uploaded transcripts with known roles and for media sessions after role confirmation. The worker validates and consumes these messages. |
 | `job.events` · `JobEventMessage` | Workers → Session API | `job_id`, `stage`, `status`, optional `error`, and `data` for object references. The API consumer and the analysis job handler are tested with simulated deliveries and publication. |
 
@@ -123,12 +124,14 @@ The [provider adapter](analysis_worker/llm.py) defaults to `USE_MOCK_LLM=true`. 
 
 ## Verification and maintenance
 
-Latest verification: 96 automated tests passed, including media submission through analysis, quote clipping, and owner-scoped WAV retrieval. That flow uses mocked FFmpeg and a simulated transcription event. Real FFmpeg clipping accuracy and live service checks are pending.
+The [transcription interface](transcription_worker/transcriber.py) accepts a local audio path and returns `list[Turn]` using the shared transcript schema. Speaker labels identify distinct voices, and the Session API role confirmation associates those labels with `client` and `therapist`.
+
+Latest verification: 97 automated tests passed, including a mock transcription serialized and loaded by the Analysis Worker. Manual Docker checks with FFmpeg 7.1.5 on ARM64 verified a WAV quote cut sample for sample and confirmed that cutting seconds 2–4 of a synthetic video produced the green segment with its 660 Hz audio. Live service checks are pending.
 
 Run the local automated suite from the project root:
 
 ```bash
-python -m pytest -q tests/test_media_ffmpeg.py tests/test_media_jobs.py tests/test_media_consumer.py tests/test_analysis.py tests/test_analysis_consumer.py tests/test_analysis_jobs.py tests/test_analysis_verifier.py tests/test_session_submission.py tests/test_session_events_consumer.py tests/test_schemas.py
+python -m pytest -q tests/test_transcriber.py tests/test_media_ffmpeg.py tests/test_media_jobs.py tests/test_media_consumer.py tests/test_analysis.py tests/test_analysis_consumer.py tests/test_analysis_jobs.py tests/test_analysis_verifier.py tests/test_session_submission.py tests/test_session_events_consumer.py tests/test_schemas.py
 ```
 
 [API routes](session_api/main.py) · [SQLite persistence](session_api/db.py) · [Event consumer](session_api/events_consumer.py) · [FFmpeg interface](media_worker/ffmpeg.py) · [Submission tests](tests/test_session_submission.py)
