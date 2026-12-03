@@ -488,6 +488,117 @@ def test_completed_job_result_errors(setup_api, problem):
         storage.get_json.assert_called_once_with(result_key)
 
 
+@pytest.fixture
+def media_ready_for_roles(setup_api):
+    client, db_path, storage, publish = setup_api
+    submission = post_sessions(client, [MEDIA], ("recording", ("video.mp4", b"sample", "video/mp4")))
+    assert submission.status_code == 202
+    job_id = submission.json()[0]["job_id"]
+    transcript_key = f"transcripts/{job_id}.json"
+    audio_key = f"audio/{job_id}.wav"
+    apply_job_event(
+        db_path,
+        JobEventMessage(
+            job_id=job_id, stage=JobStage.WAITING_ROLE_CONFIRMATION, status=JobStatus.WAITING,
+            data={"transcript_key": transcript_key, "audio_key": audio_key},
+        ),
+    )
+    storage.get_json.return_value = TRANSCRIPT["turns"]
+    publish.reset_mock()
+    return client, db_path, storage, publish, job_id, transcript_key, audio_key
+
+
+def test_role_confirmation_queues_analysis_once(media_ready_for_roles):
+    client, db_path, storage, publish, job_id, transcript_key, audio_key = media_ready_for_roles
+    url = f"/sessions/{job_id}/roles"
+    payload = {"role_map": TRANSCRIPT["role_map"]}
+    in_progress = []
+    stages_during_publish = []
+
+    def publish_analysis(*_args):
+        stages_during_publish.append(read_jobs(db_path)[job_id]["stage"])
+        in_progress.append(client.post(url, json=payload, headers=OWNER_HEADER))
+
+    publish.side_effect = publish_analysis
+    confirmed = client.post(url, json=payload, headers=OWNER_HEADER)
+    repeated = client.post(
+        url, json={"role_map": {"Speaker 1": "client", "Speaker 0": "therapist"}}, headers=OWNER_HEADER
+    )
+    changed = client.post(
+        url, json={"role_map": {"Speaker 0": "client", "Speaker 1": "therapist"}}, headers=OWNER_HEADER
+    )
+
+    assert confirmed.status_code == repeated.status_code == 202
+    assert confirmed.json() == repeated.json()
+    assert confirmed.json()["stage"] == "queued_analysis"
+    assert confirmed.json()["status"] == "waiting"
+    assert changed.status_code == 409
+    pending, = in_progress
+    assert pending.status_code == 409
+    assert stages_during_publish == ["waiting_role_confirmation"]
+    publish.assert_called_once_with(
+        QUEUE_ANALYSIS_JOBS,
+        AnalysisJobMessage(
+            job_id=job_id, transcript_key=transcript_key, audio_key=audio_key,
+            source_type="media", role_map=TRANSCRIPT["role_map"],
+        ),
+    )
+    assert json.loads(read_jobs(db_path)[job_id]["role_map"]) == TRANSCRIPT["role_map"]
+    storage.get_json.assert_called_with(transcript_key)
+
+
+def test_role_confirmation_rejects_invalid_requests_without_queuing(media_ready_for_roles):
+    client, _, storage, publish, job_id, _, _ = media_ready_for_roles
+    url = f"/sessions/{job_id}/roles"
+    wrong_owner = client.post(url, json={"role_map": TRANSCRIPT["role_map"]}, headers={"X-Owner-ID": "other"})
+    assert wrong_owner.status_code == 404
+    storage.get_json.assert_not_called()
+
+    cases = [
+        {"Speaker 0": "therapist"},
+        {**TRANSCRIPT["role_map"], "Speaker 2": "client"},
+        {"Speaker 0": "therapist", "Speaker 1": "observer"},
+    ]
+    for role_map in cases:
+        invalid = client.post(url, json={"role_map": role_map}, headers=OWNER_HEADER)
+        assert invalid.status_code == 422
+    publish.assert_not_called()
+
+    submission = post_sessions(client, [TRANSCRIPT])
+    assert submission.status_code == 202
+    publish.reset_mock()
+    transcript_job = submission.json()[0]["job_id"]
+    wrong_stage = client.post(
+        f"/sessions/{transcript_job}/roles", json={"role_map": TRANSCRIPT["role_map"]}, headers=OWNER_HEADER
+    )
+    assert wrong_stage.status_code == 409
+    publish.assert_not_called()
+
+
+def test_role_confirmation_can_retry_after_failed_publish(media_ready_for_roles):
+    client, db_path, _, publish, job_id, _, _ = media_ready_for_roles
+    url = f"/sessions/{job_id}/roles"
+    payload = {"role_map": TRANSCRIPT["role_map"]}
+    publish.side_effect = pika.exceptions.UnroutableError([])
+
+    failed = client.post(url, json=payload, headers=OWNER_HEADER)
+
+    assert failed.status_code == 503
+    assert read_jobs(db_path)[job_id]["stage"] == "waiting_role_confirmation"
+
+    def worker_starts_before_confirm(*_args):
+        apply_job_event(
+            db_path,
+            JobEventMessage(job_id=job_id, stage=JobStage.ANALYZING, status=JobStatus.RUNNING),
+        )
+
+    publish.side_effect = worker_starts_before_confirm
+    retried = client.post(url, json=payload, headers=OWNER_HEADER)
+    assert retried.status_code == 202
+    assert retried.json()["stage"] == "analyzing"
+    assert publish.call_count == 2
+
+
 def test_queue_publisher_requires_broker_confirmation_for_submissions(monkeypatch):
     connection = Mock()
     channel = connection.channel.return_value

@@ -37,12 +37,24 @@ def initialize(path: Path) -> None:
                 media_key TEXT,
                 transcript_key TEXT,
                 result_key TEXT,
+                audio_key TEXT,
+                role_map TEXT,
+                role_dispatch_until REAL,
+                roles_dispatched INTEGER NOT NULL DEFAULT 0,
                 error TEXT
             )
         """)
         columns = {column[1] for column in connection.execute("PRAGMA table_info(jobs)")}
-        if "result_key" not in columns:
-            connection.execute("ALTER TABLE jobs ADD COLUMN result_key TEXT")
+        additions = {
+            "result_key": "TEXT",
+            "audio_key": "TEXT",
+            "role_map": "TEXT",
+            "role_dispatch_until": "REAL",
+            "roles_dispatched": "INTEGER NOT NULL DEFAULT 0",
+        }
+        for name, definition in additions.items():
+            if name not in columns:
+                connection.execute(f"ALTER TABLE jobs ADD COLUMN {name} {definition}")
 
 
 def insert_job(
@@ -87,7 +99,8 @@ def apply_job_event(path: Path, event: JobEventMessage) -> None:
 
     transcript_key = event.data.get("transcript_key")
     result_key = event.data.get("result_key")
-    for key in (transcript_key, result_key):
+    audio_key = event.data.get("audio_key")
+    for key in (transcript_key, result_key, audio_key):
         if key is not None and (not isinstance(key, str) or not key.strip()):
             raise ValueError("Job event storage keys must be non-empty strings.")
 
@@ -109,10 +122,11 @@ def apply_job_event(path: Path, event: JobEventMessage) -> None:
             UPDATE jobs
             SET stage = ?, status = ?, error = ?,
                 transcript_key = COALESCE(transcript_key, ?),
-                result_key = COALESCE(result_key, ?)
+                result_key = COALESCE(result_key, ?),
+                audio_key = COALESCE(audio_key, ?)
             WHERE job_id = ?
             """,
-            (next_stage.value, event.status.value, error, transcript_key, result_key, event.job_id),
+            (next_stage.value, event.status.value, error, transcript_key, result_key, audio_key, event.job_id),
         )
 
 
@@ -152,3 +166,47 @@ def get_artifact_references(path: Path, owner_id: str, job_id: str) -> sqlite3.R
             "SELECT stage, transcript_key, result_key FROM jobs WHERE owner_id = ? AND job_id = ?",
             (owner_id, job_id),
         ).fetchone()
+
+
+def get_role_confirmation_job(path: Path, owner_id: str, job_id: str) -> sqlite3.Row | None:
+    with closing(sqlite3.connect(path)) as connection:
+        connection.row_factory = sqlite3.Row
+        return connection.execute(
+            """
+            SELECT job_id, title, source_type, stage, status, error,
+                   transcript_key, audio_key, role_map, roles_dispatched
+            FROM jobs WHERE owner_id = ? AND job_id = ?
+            """,
+            (owner_id, job_id),
+        ).fetchone()
+
+
+def claim_role_dispatch(path: Path, job_id: str, role_map: str, now: float, until: float) -> bool:
+    """Reserve one publication attempt without holding a database lock during network I/O."""
+    with closing(sqlite3.connect(path)) as connection, connection:
+        cursor = connection.execute(
+            """
+            UPDATE jobs SET role_map = ?, role_dispatch_until = ?
+            WHERE job_id = ? AND stage = ? AND roles_dispatched = 0
+              AND (role_map IS NULL OR role_map = ?)
+              AND (role_dispatch_until IS NULL OR role_dispatch_until <= ?)
+            """,
+            (role_map, until, job_id, JobStage.WAITING_ROLE_CONFIRMATION.value, role_map, now),
+        )
+        return cursor.rowcount == 1
+
+
+def finish_role_dispatch(path: Path, job_id: str, until: float, *, confirmed: bool) -> None:
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute(
+            """
+            UPDATE jobs
+            SET role_dispatch_until = NULL, roles_dispatched = ?,
+                stage = CASE WHEN ? AND stage = ? THEN ? ELSE stage END
+            WHERE job_id = ? AND role_dispatch_until = ?
+            """,
+            (
+                confirmed, confirmed, JobStage.WAITING_ROLE_CONFIRMATION.value,
+                JobStage.QUEUED_ANALYSIS.value, job_id, until,
+            ),
+        )

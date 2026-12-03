@@ -54,6 +54,11 @@ class TranscriptSubmission(BaseModel):
 
 Submission = Annotated[MediaSubmission | TranscriptSubmission, Field(discriminator="source_type")]
 submission_adapter = TypeAdapter(Submission)
+transcript_adapter = TypeAdapter(list[Turn])
+
+
+class RoleConfirmation(BaseModel):
+    role_map: dict[str, Role] = Field(min_length=1)
 
 
 class SubmissionResult(BaseModel):

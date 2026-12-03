@@ -21,11 +21,11 @@ from shared.schemas import JobStage, Turn
 
 from . import db
 from .events_consumer import consume_job_events
-from .schemas import SessionStatus, SubmissionResult
+from .roles import confirm_roles
+from .schemas import RoleConfirmation, SessionStatus, SubmissionResult, transcript_adapter
 from .submission import Publisher, submit_sessions
 
 logger = logging.getLogger(__name__)
-transcript_adapter = TypeAdapter(list[Turn])
 result_adapter = TypeAdapter(dict[str, JsonValue])
 
 
@@ -130,6 +130,10 @@ def create_app(
         except (BotoCoreError, ClientError, OSError, ValueError) as exc:
             logger.warning("Could not read analysis result for job %s (%s)", job_id, type(exc).__name__)
             raise HTTPException(502, "Could not retrieve the stored analysis result.") from exc
+
+    @app.post("/sessions/{job_id}/roles", status_code=202, response_model_exclude_none=True)
+    def confirm_session_roles(job_id: str, owner_id: OwnerId, confirmation: RoleConfirmation) -> SessionStatus:
+        return confirm_roles(db_path, owner_id, job_id, confirmation, storage_factory, publish)
 
     return app
 
