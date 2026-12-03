@@ -3,19 +3,24 @@
 import json
 import sqlite3
 from contextlib import closing
-from unittest.mock import Mock
+from io import BytesIO
+from queue import Empty, Queue
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
 import pika
 import pytest
 from botocore.exceptions import ClientError
 from fastapi.testclient import TestClient
 
+from session_api import events_consumer
 from session_api.db import apply_job_event
 from session_api.main import create_app
 from shared import mq, s3
 from shared.s3 import S3Storage
 from shared.schemas import (
     QUEUE_ANALYSIS_JOBS,
+    QUEUE_JOB_EVENTS,
     QUEUE_MEDIA_JOBS,
     AnalysisJobMessage,
     JobEventMessage,
@@ -597,6 +602,102 @@ def test_role_confirmation_can_retry_after_failed_publish(media_ready_for_roles)
     assert retried.status_code == 202
     assert retried.json()["stage"] == "analyzing"
     assert publish.call_count == 2
+
+
+def test_media_submission_through_result_with_simulated_workers(tmp_path, monkeypatch):
+    publisher_connection = Mock()
+    publisher_channel = publisher_connection.channel.return_value
+    consumer_connection = MagicMock()
+    consumer_channel = consumer_connection.__enter__.return_value.channel.return_value
+    monkeypatch.setattr(mq, "connect_with_retry", lambda: publisher_connection)
+    monkeypatch.setattr(events_consumer.pika, "BlockingConnection", lambda _parameters: consumer_connection)
+    deliveries = Queue()
+    acknowledgements = Queue()
+
+    def consume(*_args, **_kwargs):
+        while True:
+            try:
+                tag, body = deliveries.get(timeout=0.01)
+            except Empty:
+                yield None, None, None
+            else:
+                yield SimpleNamespace(delivery_tag=tag), None, body
+
+    def deliver_event(tag, event):
+        deliveries.put((tag, event.model_dump_json().encode()))
+        assert acknowledgements.get(timeout=2) == tag
+
+    consumer_channel.consume.side_effect = consume
+    consumer_channel.basic_ack.side_effect = lambda *, delivery_tag: acknowledgements.put(delivery_tag)
+
+    objects = {}
+    s3_client = Mock()
+
+    def upload_media(file, _bucket, key):
+        objects[key] = file.read()
+
+    s3_client.upload_fileobj.side_effect = upload_media
+    s3_client.get_object.side_effect = lambda *, Bucket, Key: {"Body": BytesIO(objects[Key])}
+    monkeypatch.setattr(s3.boto3, "client", lambda *_args, **_kwargs: s3_client)
+
+    with TestClient(create_app(tmp_path / "jobs.sqlite")) as client:
+        submitted = post_sessions(
+            client, [MEDIA], ("recording", ("video.mp4", b"sample", "video/mp4"))
+        )
+        assert submitted.status_code == 202
+        job_id = submitted.json()[0]["job_id"]
+        session_url = f"/sessions/{job_id}"
+        media_message, = publisher_channel.basic_publish.call_args_list
+        assert media_message.kwargs["routing_key"] == QUEUE_MEDIA_JOBS
+        media_job = MediaJobMessage.model_validate_json(media_message.kwargs["body"])
+        assert media_job.job_id == job_id
+        assert objects[media_job.media_key] == b"sample"
+
+        transcript_key = f"transcripts/{job_id}.json"
+        audio_key = f"audio/{job_id}.wav"
+        objects[transcript_key] = json.dumps(TRANSCRIPT["turns"]).encode()
+        objects[audio_key] = b"sample audio"
+        deliver_event(
+            1,
+            JobEventMessage(
+                job_id=job_id, stage=JobStage.WAITING_ROLE_CONFIRMATION, status=JobStatus.WAITING,
+                data={"transcript_key": transcript_key, "audio_key": audio_key},
+            ),
+        )
+        transcript = client.get(f"{session_url}/transcript", headers=OWNER_HEADER)
+        assert transcript.status_code == 200
+        assert transcript.json() == TRANSCRIPT["turns"]
+
+        roles = client.post(f"{session_url}/roles", headers=OWNER_HEADER, json={"role_map": TRANSCRIPT["role_map"]})
+        assert roles.status_code == 202
+        assert roles.json()["stage"] == "queued_analysis"
+        _, analysis_message = publisher_channel.basic_publish.call_args_list
+        assert analysis_message.kwargs["routing_key"] == QUEUE_ANALYSIS_JOBS
+        assert AnalysisJobMessage.model_validate_json(analysis_message.kwargs["body"]) == AnalysisJobMessage(
+            job_id=job_id, transcript_key=transcript_key, audio_key=audio_key,
+            source_type="media", role_map=TRANSCRIPT["role_map"],
+        )
+
+        result_key = f"results/{job_id}.json"
+        result = {"findings": [{"topic": "Work", "turn_id": "t2"}], "follow_up_questions": ["What changed?"]}
+        objects[result_key] = json.dumps(result).encode()
+        deliver_event(
+            2,
+            JobEventMessage(
+                job_id=job_id, stage=JobStage.COMPLETED, status=JobStatus.FINISHED,
+                data={"result_key": result_key},
+            ),
+        )
+        status = client.get(session_url, headers=OWNER_HEADER)
+        assert status.status_code == 200
+        assert (status.json()["job_id"], status.json()["stage"], status.json()["status"]) == (
+            job_id, "completed", "finished",
+        )
+        response = client.get(f"{session_url}/result", headers=OWNER_HEADER)
+        assert response.status_code == 200
+        assert response.json() == result
+
+    consumer_channel.consume.assert_called_once_with(QUEUE_JOB_EVENTS, auto_ack=False, inactivity_timeout=0.5)
 
 
 def test_queue_publisher_requires_broker_confirmation_for_submissions(monkeypatch):

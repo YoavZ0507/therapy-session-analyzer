@@ -4,14 +4,14 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 
 ## Project status
 
-**Milestone 2 is in progress.** The Session API can accept a session, queue its first job, show progress, confirm speaker roles, and return transcripts and completed analysis results from storage. The next task is to **verify the full media submission-to-result flow in one automated test** with simulated worker events.
+**Milestone 2 is in progress.** The Session API step is complete and verified with simulated worker events. The Analysis Worker has result models and a citation verifier. The next task is to **connect a mock LLM to the verifier and assemble results with YouTube playback links**.
 
 | Step | Scope | Status |
 |---|---|---|
 | 0 | Choose three excerpts and record their metadata in [excerpts.json](data/excerpts.json). | Complete |
 | 1 | Set up RabbitMQ, SeaweedFS, and shared message models. | Implemented. Live infrastructure tests are pending. |
-| 2 | Build the Session API and SQLite persistence. | In progress. The API operations are implemented and tested individually. A full simulated submission-to-result test remains. |
-| 3 | Build the Analysis Worker with a mock LLM and verify citations against client turns. | Planned |
+| 2 | Build the Session API and SQLite persistence. | Complete. An automated test covers media submission, transcript retrieval, speaker-role confirmation, analysis dispatch, and result retrieval under the same job ID. |
+| 3 | Build the Analysis Worker with a mock LLM and verify citations against client turns. | In progress. Result models and citation verification are implemented. Mock analysis, result storage, and queue consumption remain. |
 | 4 | Build the FFmpeg Media Worker and verify clipping and playback with synthetic media. | Planned |
 | 5 | Build the Transcription Worker with mock Deepgram and run all four Python services together in Compose. | Planned |
 | 6 | Connect real Deepgram and LLM providers and demonstrate both input paths in Requestly. | Planned |
@@ -24,6 +24,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 - Retrieve an uploaded transcript immediately, or retrieve a media transcript after its ready event has been processed.
 - Confirm speaker roles for a media transcript and queue it for analysis with its transcript and audio references.
 - Retrieve a stored analysis result after a completion event records its object key.
+- Verify proposed citations against client turns in code, with unit tests covering supported and unsupported quotes. The verifier is ready to be integrated into the Analysis Worker.
 
 The automated API suite uses real SQLite and mocked RabbitMQ and SeaweedFS connections. The workers and the complete processing pipeline remain to be built.
 
@@ -47,7 +48,7 @@ All current endpoints require `X-Owner-ID`. The caller supplies this identifier 
 | `GET /sessions` | Lists the owner's sessions, newest first. |
 | `GET /sessions/{job_id}` | Returns the title, source type, stage, status, and failure reason when present. |
 | `GET /sessions/{job_id}/transcript` | Returns a JSON array of `Turn` objects when the transcript is available. |
-| `GET /sessions/{job_id}/result` | Returns the stored analysis JSON object once the job is completed and a result key is available. The Analysis Worker will define the fields inside this object. |
+| `GET /sessions/{job_id}/result` | Returns the stored analysis JSON object once the job is completed and a result key is available. The Analysis Worker result contract is described below. |
 | `POST /sessions/{job_id}/roles` | Accepts a JSON `role_map` for a session waiting for role confirmation. The keys must match the transcript's speaker labels, and each value must be `client` or `therapist`. Returns `202` with the current job status after confirmed dispatch. |
 
 - **Media input.** Provide `title`, `source_type: "media"`, `media_kind`, and `file_field`. The value of `file_field` names the multipart file part. For `full`, also provide `start_seconds` and `duration_seconds`. For `clip`, attach the pre-cut file and omit the cutting times.
@@ -89,14 +90,20 @@ Example transcript-ready event:
 }
 ```
 
+## Analysis result contract
+
+The [analysis models](analysis_worker/schemas.py) define a result with `job_id`, `findings`, and `follow_up_questions`. Findings include an ID, topic, summary, and a kind of `happiness`, `sadness`, or `change`. Follow-up questions include an ID and question text. Each returned item has at least one verified quote in `evidence`.
+
+The model proposes a `turn_id` and exact quote text. The [citation verifier](analysis_worker/verifier.py) accepts it only when the ID identifies one turn, the role map assigns the speaker to `client`, and the quote is a nonblank substring of the turn. Verified evidence uses the source turn's start and end times. YouTube playback links will be added during result assembly.
+
 ## Verification and maintenance
 
-Latest verification: 33 automated tests passed. Live RabbitMQ and SeaweedFS checks are pending.
+Latest verification: 42 automated tests passed, including citation verification and the full Session API media flow with simulated worker events. Live RabbitMQ and SeaweedFS checks are pending.
 
 Run the local automated suite from the project root:
 
 ```bash
-python -m pytest -q tests/test_session_submission.py tests/test_session_events_consumer.py tests/test_schemas.py
+python -m pytest -q tests/test_analysis_verifier.py tests/test_session_submission.py tests/test_session_events_consumer.py tests/test_schemas.py
 ```
 
 [API routes](session_api/main.py) · [SQLite persistence](session_api/db.py) · [Event consumer](session_api/events_consumer.py) · [Submission tests](tests/test_session_submission.py)
