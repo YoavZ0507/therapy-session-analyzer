@@ -1,4 +1,4 @@
-"""FastAPI entry point for session submission."""
+"""FastAPI entry point for session submission and status."""
 
 import json
 import os
@@ -6,17 +6,29 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
+from threading import Event, Thread
 from typing import Annotated
 
-from fastapi import FastAPI, Form, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
 from shared.mq import publish_message
 from shared.s3 import S3Storage
 
 from . import db
-from .schemas import SubmissionResult
+from .events_consumer import consume_job_events
+from .schemas import SessionStatus, SubmissionResult
 from .submission import Publisher, submit_sessions
+
+
+async def read_owner_id(value: Annotated[str, Header(alias="X-Owner-ID", min_length=1)]) -> str:
+    owner_id = value.strip()
+    if not owner_id:
+        raise HTTPException(422, "X-Owner-ID must not be blank.")
+    return owner_id
+
+
+OwnerId = Annotated[str, Depends(read_owner_id)]
 
 
 def create_app(
@@ -24,13 +36,24 @@ def create_app(
     *,
     storage_factory: Callable[[], S3Storage] = S3Storage,
     publish: Publisher = partial(publish_message, confirm_delivery=True),
+    event_consumer: Callable[[Path, Event], None] | None = consume_job_events,
 ) -> FastAPI:
     db_path = db_path or Path(os.getenv("SESSION_DB_PATH", "sessions.sqlite"))
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         await run_in_threadpool(db.initialize, db_path)
-        yield
+        if event_consumer is None:
+            yield
+            return
+        stop = Event()
+        consumer = Thread(target=event_consumer, args=(db_path, stop), name="job-events", daemon=True)
+        consumer.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            await run_in_threadpool(consumer.join, 6)
 
     app = FastAPI(title="Therapy Session Explorer", lifespan=lifespan)
 
@@ -43,13 +66,10 @@ def create_app(
     async def create_sessions(
         request: Request,
         sessions: Annotated[str, Form(media_type="multipart/form-data")],
-        owner_id: Annotated[str, Header(alias="X-Owner-ID", min_length=1)],
+        owner_id: OwnerId,
     ) -> list[SubmissionResult]:
         if request.headers.get("content-type", "").split(";", 1)[0].lower() != "multipart/form-data":
             raise HTTPException(415, "Submit the sessions manifest and files as multipart/form-data.")
-        owner_id = owner_id.strip()
-        if not owner_id:
-            raise HTTPException(422, "X-Owner-ID must not be blank.")
         try:
             items = json.loads(sessions)
         except json.JSONDecodeError as exc:
@@ -59,6 +79,17 @@ def create_app(
         return await run_in_threadpool(
             submit_sessions, items, await request.form(), owner_id, db_path, storage_factory, publish
         )
+
+    @app.get("/sessions", response_model_exclude_none=True)
+    def list_sessions(owner_id: OwnerId) -> list[SessionStatus]:
+        return db.list_jobs(db_path, owner_id)
+
+    @app.get("/sessions/{job_id}", response_model_exclude_none=True)
+    def get_session(job_id: str, owner_id: OwnerId) -> SessionStatus:
+        job = db.get_job(db_path, owner_id, job_id)
+        if job is None:
+            raise HTTPException(404, "Session not found.")
+        return job
 
     return app
 

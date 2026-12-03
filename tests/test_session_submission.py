@@ -1,4 +1,4 @@
-"""Exercise the real multipart route and SQLite with local transport doubles."""
+"""Exercise Session API submission and status with SQLite and local transport doubles."""
 
 import json
 import sqlite3
@@ -9,6 +9,7 @@ import pika
 import pytest
 from fastapi.testclient import TestClient
 
+from session_api.db import apply_job_event
 from session_api.main import create_app
 from shared import mq, s3
 from shared.s3 import S3Storage
@@ -16,6 +17,9 @@ from shared.schemas import (
     QUEUE_ANALYSIS_JOBS,
     QUEUE_MEDIA_JOBS,
     AnalysisJobMessage,
+    JobEventMessage,
+    JobStage,
+    JobStatus,
     MediaJobMessage,
 )
 
@@ -46,15 +50,15 @@ def setup_api(tmp_path):
     db_path = tmp_path / "jobs.sqlite"
     storage = Mock(spec=S3Storage)
     publish = Mock()
-    app = create_app(db_path, storage_factory=lambda: storage, publish=publish)
+    app = create_app(db_path, storage_factory=lambda: storage, publish=publish, event_consumer=None)
     with TestClient(app) as client:
         yield client, db_path, storage, publish
 
 
-def post_sessions(client, items, *files):
+def post_sessions(client, items, *files, headers=OWNER_HEADER):
     return client.post(
         "/sessions",
-        headers=OWNER_HEADER,
+        headers=headers,
         files=[("sessions", (None, json.dumps(items))), *files],
     )
 
@@ -93,7 +97,7 @@ def test_mixed_batch_routes_valid_items_and_identifies_missing_attachment(tmp_pa
     missing_clip = {**MEDIA, "title": "Missing clip", "media_kind": "clip", "file_field": "clip"}
     missing_clip.pop("start_seconds")
     missing_clip.pop("duration_seconds")
-    with TestClient(create_app(db_path)) as client:
+    with TestClient(create_app(db_path, event_consumer=None)) as client:
         response = post_sessions(
             client, [MEDIA, TRANSCRIPT, missing_clip], ("recording", ("video.mp4", b"sample", "video/mp4"))
         )
@@ -213,6 +217,138 @@ def test_invalid_item_does_not_store_or_publish(setup_api, item, error):
     assert read_jobs(db_path) == {}
     assert storage.mock_calls == []
     publish.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("item", "files", "stage"),
+    [
+        (MEDIA, [("recording", ("video.mp4", b"sample", "video/mp4"))], "queued_media"),
+        (TRANSCRIPT, [], "queued_analysis"),
+    ],
+)
+def test_get_session_returns_saved_status(setup_api, item, files, stage):
+    client, _, _, _ = setup_api
+    submission = post_sessions(client, [item], *files)
+    assert submission.status_code == 202
+    job_id = submission.json()[0]["job_id"]
+
+    response = client.get(f"/sessions/{job_id}", headers=OWNER_HEADER)
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "job_id": job_id,
+        "title": item["title"],
+        "source_type": item["source_type"],
+        "status": "waiting",
+        "stage": stage,
+    }
+
+
+def test_get_session_returns_publish_failure_reason(setup_api):
+    client, _, _, publish = setup_api
+    publish.side_effect = pika.exceptions.UnroutableError([])
+    submission = post_sessions(client, [TRANSCRIPT])
+    assert submission.status_code == 202
+    failed = submission.json()[0]
+
+    response = client.get(f"/sessions/{failed['job_id']}", headers=OWNER_HEADER)
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "job_id": failed["job_id"],
+        "title": TRANSCRIPT["title"],
+        "source_type": "transcript",
+        "status": "failed",
+        "stage": "failed",
+        "error": "Could not confirm that the job was queued.",
+    }
+
+
+def test_list_sessions_returns_only_the_owners_jobs(setup_api):
+    client, _, _, _ = setup_api
+    other_owner = {"X-Owner-ID": "reviewer-2"}
+    first = post_sessions(client, [TRANSCRIPT, {**TRANSCRIPT, "title": "Second excerpt"}])
+    second = post_sessions(client, [TRANSCRIPT], headers=other_owner)
+    assert first.status_code == second.status_code == 202
+    first_ids = [item["job_id"] for item in first.json()]
+    second_id = second.json()[0]["job_id"]
+
+    response = client.get("/sessions", headers=OWNER_HEADER)
+    other_response = client.get("/sessions", headers=other_owner)
+    empty_response = client.get("/sessions", headers={"X-Owner-ID": "reviewer-3"})
+
+    assert response.status_code == other_response.status_code == empty_response.status_code == 200
+    assert [item["job_id"] for item in response.json()] == first_ids[::-1]
+    assert [item["job_id"] for item in other_response.json()] == [second_id]
+    assert empty_response.json() == []
+
+
+def test_get_session_hides_missing_and_other_owners_jobs(setup_api):
+    client, _, _, _ = setup_api
+    submission = post_sessions(client, [TRANSCRIPT])
+    assert submission.status_code == 202
+    job_id = submission.json()[0]["job_id"]
+
+    missing = client.get("/sessions/missing", headers=OWNER_HEADER)
+    other_owner = client.get(f"/sessions/{job_id}", headers={"X-Owner-ID": "reviewer-2"})
+
+    assert missing.status_code == other_owner.status_code == 404
+    assert missing.json() == other_owner.json() == {"detail": "Session not found."}
+
+
+def test_worker_events_update_the_saved_session_in_stage_order(setup_api):
+    client, db_path, _, _ = setup_api
+    submission = post_sessions(client, [MEDIA], ("recording", ("video.mp4", b"sample", "video/mp4")))
+    assert submission.status_code == 202
+    job_id = submission.json()[0]["job_id"]
+    url = f"/sessions/{job_id}"
+
+    processing = JobEventMessage(job_id=job_id, stage=JobStage.PROCESSING_MEDIA, status=JobStatus.RUNNING)
+    apply_job_event(db_path, processing)
+    status = client.get(url, headers=OWNER_HEADER).json()
+    assert (status["stage"], status["status"]) == ("processing_media", "running")
+
+    ready = JobEventMessage(
+        job_id=job_id, stage=JobStage.WAITING_ROLE_CONFIRMATION, status=JobStatus.WAITING,
+        data={"transcript_key": "transcripts/session.json"},
+    )
+    apply_job_event(db_path, ready)
+    apply_job_event(db_path, ready)
+    apply_job_event(db_path, processing)
+    apply_job_event(db_path, processing.model_copy(update={"status": JobStatus.FAILED, "error": "Old failure"}))
+    status = client.get(url, headers=OWNER_HEADER).json()
+    assert (status["stage"], status["status"]) == ("waiting_role_confirmation", "waiting")
+    assert read_jobs(db_path)[job_id]["transcript_key"] == "transcripts/session.json"
+
+    completed = JobEventMessage(
+        job_id=job_id, stage=JobStage.COMPLETED, status=JobStatus.FINISHED,
+        data={"result_key": "results/session.json"},
+    )
+    apply_job_event(db_path, completed)
+    apply_job_event(db_path, completed.model_copy(update={"job_id": "unknown"}))
+    apply_job_event(db_path, JobEventMessage(job_id=job_id, stage=JobStage.FAILED, status=JobStatus.FAILED))
+    status = client.get(url, headers=OWNER_HEADER).json()
+    assert (status["stage"], status["status"]) == ("completed", "finished")
+    jobs = read_jobs(db_path)
+    assert set(jobs) == {job_id}
+    assert jobs[job_id]["result_key"] == "results/session.json"
+
+
+def test_worker_failure_reason_is_saved_and_final(setup_api):
+    client, db_path, _, _ = setup_api
+    submission = post_sessions(client, [TRANSCRIPT])
+    assert submission.status_code == 202
+    job_id = submission.json()[0]["job_id"]
+    failed = JobEventMessage(job_id=job_id, stage=JobStage.FAILED, status=JobStatus.FAILED, error="Analysis unavailable")
+    apply_job_event(db_path, failed)
+    apply_job_event(
+        db_path, JobEventMessage(job_id=job_id, stage=JobStage.ANALYZING, status=JobStatus.RUNNING)
+    )
+
+    response = client.get(f"/sessions/{job_id}", headers=OWNER_HEADER)
+    assert response.status_code == 200
+    status = response.json()
+    assert (status["stage"], status["status"], status["error"]) == ("failed", "failed", "Analysis unavailable")
 
 
 def test_queue_publisher_requires_broker_confirmation_for_submissions(monkeypatch):

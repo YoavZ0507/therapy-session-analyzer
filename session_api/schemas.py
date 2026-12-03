@@ -1,4 +1,4 @@
-"""Request and response contracts for session submission."""
+"""Request and response contracts for the Session API."""
 
 from typing import Annotated, Literal
 
@@ -62,4 +62,13 @@ class SubmissionResult(BaseModel):
     job_id: str | None = None
     stage: JobStage | None = None
     status: JobStatus | None = None
+    error: str | None = None
+
+
+class SessionStatus(BaseModel):
+    job_id: str
+    title: str
+    source_type: SourceType
+    stage: JobStage
+    status: JobStatus
     error: str | None = None
