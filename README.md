@@ -4,14 +4,14 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 
 ## Project status
 
-**Milestone 2 is in progress.** The Session API step is complete and verified with simulated worker events. The Analysis Worker now consumes RabbitMQ jobs and hands them to its analysis handler. The next task is to **implement and test bounded consumer retries and terminal failure reporting**.
+**Milestone 2 is in progress.** The Session API and Analysis Worker steps are complete for the mock-backed transcript flow. An automated test verifies that an uploaded transcript reaches a finished result with a verified quote and a timestamped YouTube link. The next task is to **build the FFmpeg Media Worker**.
 
 | Step | Scope | Status |
 |---|---|---|
 | 0 | Choose three excerpts and record their metadata in [excerpts.json](data/excerpts.json). | Complete |
 | 1 | Set up RabbitMQ, SeaweedFS, and shared message models. | Implemented. Live infrastructure tests are pending. |
 | 2 | Build the Session API and SQLite persistence. | Complete. An automated test covers media submission, transcript retrieval, speaker-role confirmation, analysis dispatch, and result retrieval under the same job ID. |
-| 3 | Build the Analysis Worker with a mock LLM and verify citations against client turns. | In progress. Analysis, result storage, event publication, and basic queue consumption are implemented. Bounded consumer retries and the submission-to-result test remain. |
+| 3 | Build the Analysis Worker with a mock LLM and verify citations against client turns. | Complete with mocks. The transcript submission-to-result test runs both consumers and checks the stored result, final job status, verified quote, and playback link. |
 | 4 | Build the FFmpeg Media Worker and verify clipping and playback with synthetic media. | Planned |
 | 5 | Build the Transcription Worker with mock Deepgram and run all four Python services together in Compose. | Planned |
 | 6 | Connect real Deepgram and LLM providers and demonstrate both input paths in Requestly. | Planned |
@@ -28,6 +28,8 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 - Run analysis locally with the mock model, discard unsupported citations, and attach timestamped YouTube playback links for transcript submissions.
 - Process one analysis job using the S3 storage interface and an injected event publisher. A retry can reuse an already stored result.
 - Run `python -m analysis_worker` to consume and validate `analysis.jobs` messages. The worker rejects malformed deliveries before processing and acknowledges a valid delivery after its handler returns.
+- Retry a failed analysis attempt with a confirmed replacement delivery, reuse an already stored result, and publish a failure reason if processing attempts are exhausted.
+- Submit a transcript to the API and retrieve a finished result produced by the Analysis Worker with the mock LLM in the automated suite.
 
 The automated API suite uses real SQLite and mocked RabbitMQ and SeaweedFS connections. The Media and Transcription workers and the complete processing pipeline remain to be built.
 
@@ -103,13 +105,13 @@ The [analysis pipeline](analysis_worker/analysis.py) validates every proposal ag
 
 The [analysis job handler](analysis_worker/jobs.py) publishes `analyzing` with `running` before a new analysis and saves the result to `results/{job_id}.json` before publishing `completed` with `finished` and `data.result_key`. If a publish fails after the write, a later attempt can read the stored result and publish completion again. An invalid stored transcript or a second model-format error produces an event with `stage: "analyzing"`, `status: "failed"`, and a failure reason for the API. Other storage and publication failures propagate to the caller for retry.
 
-The [consumer entry point](analysis_worker/__main__.py) uses confirmed event publication. A handler error currently exits the consumer with the delivery unacknowledged so RabbitMQ can redeliver it. Bounded in-worker retries and reporting after retry exhaustion are the next task.
+The [consumer entry point](analysis_worker/__main__.py) allows three processing attempts per job, using the `x-retries` message header. It acknowledges the original delivery after RabbitMQ confirms the replacement message or the terminal event. A processing error on the last attempt produces a failure event. If an event cannot be confirmed after the retry limit, the consumer closes with the original delivery unacknowledged. In particular, a failed completion publication leaves the saved result intact for redelivery.
 
 The [provider adapter](analysis_worker/llm.py) defaults to `USE_MOCK_LLM=true`. To enable OpenAI Chat Completions with strict Structured Outputs locally, set `USE_MOCK_LLM=false` and `LLM_API_KEY` in the Git-ignored `.env`. The tracked [environment example](.env.example) contains blank key values. Deployments can inject the same settings through the process environment. The model for the Analysis Worker is selected by `ANALYSIS_LLM_MODEL` in [project_models.py](project_models.py). Real mode sends turn IDs, labels, text, and the role map to OpenAI. The adapter's request and response handling have been tested with mocked HTTP.
 
 ## Verification and maintenance
 
-Latest verification: 58 automated tests passed, including routing valid analysis deliveries, rejecting malformed deliveries, and leaving a failed delivery unacknowledged. Live service checks are pending.
+Latest verification: 64 automated tests passed, including the transcript flow from API submission through the Analysis Worker to result retrieval. The test uses real SQLite, the mock LLM, and simulated RabbitMQ and S3 transports. Live service checks are pending.
 
 Run the local automated suite from the project root:
 

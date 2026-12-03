@@ -7,12 +7,14 @@ from io import BytesIO
 from queue import Empty, Queue
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
+from urllib.parse import parse_qs, urlparse
 
 import pika
 import pytest
 from botocore.exceptions import ClientError
 from fastapi.testclient import TestClient
 
+from analysis_worker import __main__ as analysis_worker
 from session_api import events_consumer
 from session_api.db import apply_job_event
 from session_api.main import create_app
@@ -698,6 +700,99 @@ def test_media_submission_through_result_with_simulated_workers(tmp_path, monkey
         assert response.json() == result
 
     consumer_channel.consume.assert_called_once_with(QUEUE_JOB_EVENTS, auto_ack=False, inactivity_timeout=0.5)
+
+
+def test_transcript_submission_through_analysis_worker_to_api_result(tmp_path, monkeypatch):
+    worker_connection = MagicMock()
+    analysis_channel = worker_connection.__enter__.return_value.channel.return_value
+    publisher_channel = worker_connection.channel.return_value
+    api_connection = MagicMock()
+    event_channel = api_connection.__enter__.return_value.channel.return_value
+    monkeypatch.setattr(mq, "connect_with_retry", lambda: worker_connection)
+    monkeypatch.setattr(events_consumer.pika, "BlockingConnection", lambda _parameters: api_connection)
+    monkeypatch.setattr(analysis_worker, "load_dotenv", Mock())
+    monkeypatch.setenv("USE_MOCK_LLM", "true")
+
+    analysis_deliveries = Queue()
+    event_deliveries = Queue()
+    applied_events = Queue()
+    published_events = []
+
+    def publish(*, routing_key, body, properties, mandatory, **_kwargs):
+        assert mandatory
+        if routing_key == QUEUE_ANALYSIS_JOBS:
+            analysis_deliveries.put((body, properties))
+        else:
+            assert routing_key == QUEUE_JOB_EVENTS
+            published_events.append(JobEventMessage.model_validate_json(body))
+            event_deliveries.put((len(published_events), body, properties))
+
+    def consume_analysis():
+        registration = analysis_channel.basic_consume.call_args.kwargs
+        assert registration["queue"] == QUEUE_ANALYSIS_JOBS
+        body, properties = analysis_deliveries.get_nowait()
+        registration["on_message_callback"](analysis_channel, SimpleNamespace(delivery_tag=1), properties, body)
+
+    def consume_events(*_args, **_kwargs):
+        while True:
+            try:
+                tag, body, properties = event_deliveries.get(timeout=0.01)
+            except Empty:
+                yield None, None, None
+            else:
+                yield SimpleNamespace(delivery_tag=tag), properties, body
+
+    publisher_channel.basic_publish.side_effect = publish
+    analysis_channel.start_consuming.side_effect = consume_analysis
+    event_channel.consume.side_effect = consume_events
+    event_channel.basic_ack.side_effect = lambda *, delivery_tag: applied_events.put(delivery_tag)
+
+    objects = {}
+    s3_client = Mock()
+
+    def read_object(*, Bucket, Key):
+        if Key not in objects:
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+        return {"Body": BytesIO(objects[Key])}
+
+    def write_object(*, Bucket, Key, Body, ContentType):
+        objects[Key] = Body
+
+    s3_client.get_object.side_effect = read_object
+    s3_client.put_object.side_effect = write_object
+    monkeypatch.setattr(s3.boto3, "client", lambda *_args, **_kwargs: s3_client)
+
+    with TestClient(create_app(tmp_path / "jobs.sqlite")) as client:
+        submitted = post_sessions(client, [TRANSCRIPT])
+        assert submitted.status_code == 202
+        queued, = submitted.json()
+        job_id = queued["job_id"]
+        assert queued["stage"] == "queued_analysis"
+
+        analysis_worker.main()
+        assert [applied_events.get(timeout=2) for _ in range(2)] == [1, 2]
+        status = client.get(f"/sessions/{job_id}", headers=OWNER_HEADER)
+        result = client.get(f"/sessions/{job_id}/result", headers=OWNER_HEADER)
+
+    assert status.status_code == result.status_code == 200
+    assert (status.json()["job_id"], status.json()["stage"], status.json()["status"]) == (
+        job_id, "completed", "finished",
+    )
+    assert [(event.job_id, event.stage) for event in published_events] == [
+        (job_id, JobStage.ANALYZING), (job_id, JobStage.COMPLETED),
+    ]
+    analysis_channel.basic_ack.assert_called_once_with(delivery_tag=1)
+    result_key = published_events[-1].data["result_key"]
+    assert result_key == f"results/{job_id}.json"
+    assert result.json() == json.loads(objects[result_key])
+    assert result.json()["job_id"] == job_id
+    finding, = result.json()["findings"]
+    question, = result.json()["follow_up_questions"]
+    quote, = finding["evidence"]
+    assert question["evidence"] == [quote]
+    assert (quote["turn_id"], quote["text"], quote["start_time"], quote["end_time"]) == ("t2", "I felt good.", 2, 4)
+    assert quote["playback"]["type"] == "youtube"
+    assert parse_qs(urlparse(quote["playback"]["url"]).query) == {"v": ["7LD8iC4NqXM"], "t": ["222s"]}
 
 
 def test_queue_publisher_requires_broker_confirmation_for_submissions(monkeypatch):

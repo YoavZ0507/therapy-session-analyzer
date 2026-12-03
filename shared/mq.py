@@ -97,10 +97,11 @@ def consume_queue(
     on_permanent_failure: Callable[[ModelT | None, bytes, Exception], None] | None = None,
     max_retries: int = 3,
 ) -> None:
-    """Consume messages with manual acknowledgments.
+    """Consume messages with manual acknowledgments and bounded attempts.
 
-    When max_retries is zero, handler errors propagate and closing the connection
-    leaves the delivery available for redelivery.
+    With retries enabled, max_retries is the total number of attempts. A delivery
+    is acknowledged after handling, a confirmed retry publish, or terminal
+    failure reporting. Unhandled failures leave it available for redelivery.
     """
 
     def _callback(ch: BlockingChannel, method, properties, body: bytes) -> None:
@@ -118,17 +119,24 @@ def consume_queue(
         except Exception as exc:  # noqa: BLE001 - worker loop must classify retry vs permanent failure
             if max_retries == 0:
                 raise
-            retries = int((properties.headers or {}).get("x-retries", 0))
-            logger.exception("Error processing message on %s (attempt %s)", queue_name, retries + 1)
+            headers = dict(properties.headers or {}) if properties is not None else {}
+            count = headers.get("x-retries", 0)
+            retries = count if type(count) is int and count >= 0 else 0
+            logger.warning(
+                "Error processing message on %s (attempt %s): %s", queue_name, retries + 1, type(exc).__name__,
+            )
             if retries + 1 < max_retries:
+                headers["x-retries"] = retries + 1
                 publish_message(
                     queue_name,
                     parsed,
-                    headers={"x-retries": retries + 1},
-                    channel=ch,
+                    headers=headers,
+                    confirm_delivery=True,
                 )
             elif on_permanent_failure is not None:
                 on_permanent_failure(parsed, body, exc)
+            else:
+                raise
         ch.basic_ack(delivery_tag=method.delivery_tag)
 
     with connect_with_retry() as connection:
