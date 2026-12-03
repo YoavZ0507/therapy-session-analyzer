@@ -1,0 +1,96 @@
+# Therapy Session Explorer
+
+A Python backend for submitting therapy sessions, tracking processing, and reviewing findings backed by playable client quotes.
+
+## Project status
+
+**Milestone 2 is in progress.** The Session API can accept a session, queue its first job, show progress, and return the transcript. The next task is to **retrieve analysis results by job ID** using the result key already recorded from worker events.
+
+| Step | Scope | Status |
+|---|---|---|
+| 0 | Choose three excerpts and record their metadata in [excerpts.json](data/excerpts.json). | Complete |
+| 1 | Set up RabbitMQ, SeaweedFS, and shared message models. | Implemented. Live infrastructure tests are pending. |
+| 2 | Build the Session API and SQLite persistence. | In progress. Submission, status reads, event consumption, and transcript retrieval are implemented. Result retrieval and speaker-role confirmation remain. |
+| 3 | Build the Analysis Worker with a mock LLM and verify citations against client turns. | Planned |
+| 4 | Build the FFmpeg Media Worker and verify clipping and playback with synthetic media. | Planned |
+| 5 | Build the Transcription Worker with mock Deepgram and run all four Python services together in Compose. | Planned |
+| 6 | Connect real Deepgram and LLM providers and demonstrate both input paths in Requestly. | Planned |
+
+## Current capabilities
+
+- Submit a single session or a batch of full media files, pre-cut clips, or transcripts with known speaker roles. Each valid item gets a job ID. Invalid items receive individual errors.
+- List an owner's sessions and read a job's stage, status, and failure reason.
+- Consume worker events from RabbitMQ and record progress, transcript keys, and result keys in SQLite.
+- Retrieve an uploaded transcript immediately, or retrieve a media transcript after its ready event has been processed.
+
+The automated API suite uses real SQLite and mocked RabbitMQ and SeaweedFS connections. The workers and the complete processing pipeline remain to be built.
+
+## Service boundaries
+
+| Component | Responsibility |
+|---|---|
+| HTTP client, such as Requestly | Submits sessions and reads progress using the returned `job_id`. |
+| Session API | Owns SQLite reads and writes. Stores session records and object keys, publishes initial jobs, and consumes progress events. |
+| RabbitMQ | Carries JSON messages with job IDs, object keys, and processing parameters. Queues are durable and job messages are persistent. |
+| SeaweedFS (S3) | Stores media and transcript contents. Extracted audio, quote clips, and results will also use object storage. |
+| Workers | Will read their input objects directly from S3 using the keys in job messages and report progress through `job.events`. |
+
+## HTTP contract
+
+All current endpoints require `X-Owner-ID`. The caller supplies this identifier for local development. Authentication remains unimplemented.
+
+| Implemented endpoint | Behavior |
+|---|---|
+| `POST /sessions` | Accepts `multipart/form-data` with a text field named `sessions` containing a JSON array, including for single submissions. Returns `202` with one outcome per item in input order. |
+| `GET /sessions` | Lists the owner's sessions, newest first. |
+| `GET /sessions/{job_id}` | Returns the title, source type, stage, status, and failure reason when present. |
+| `GET /sessions/{job_id}/transcript` | Returns a JSON array of `Turn` objects when the transcript is available. |
+
+- **Media input.** Provide `title`, `source_type: "media"`, `media_kind`, and `file_field`. The value of `file_field` names the multipart file part. For `full`, also provide `start_seconds` and `duration_seconds`. For `clip`, attach the pre-cut file and omit the cutting times.
+- **Transcript input.** Provide `title`, `source_type: "transcript"`, `turns`, and `youtube_url`. Provide `excerpt_start_seconds` when the excerpt starts after the beginning of the original video. If speaker labels are anything other than `client` and `therapist`, provide a `role_map` covering every speaker.
+- **Submission failures.** A missing attachment produces an error for that item while the batch continues. If RabbitMQ does not confirm dispatch for a stored job, its response and SQLite record report `failed`.
+- **Read errors.** Job-specific routes return `404` for a missing job or a job belonging to another owner. Transcript reads return `409` when the record has no transcript key and `502` when the stored transcript cannot be retrieved or fails validation.
+
+## RabbitMQ contracts
+
+Each job keeps its `job_id` throughout processing. The [Pydantic message models](shared/schemas.py) define the message fields and defaults.
+
+| Queue and model | Producer → Consumer | Payload and current behavior |
+|---|---|---|
+| `media.jobs` · `MediaJobMessage` | Session API → Media Worker | `job_id`, `media_key`, `media_kind`, cutting times, and `action`. The API publishes `prepare` messages. Worker consumption and `clip_quotes` processing are planned. |
+| `transcribe.jobs` · `TranscribeJobMessage` | Media Worker → Transcription Worker | `job_id` and `audio_key`. The message model and queue name are defined. Both workers are planned. |
+| `analysis.jobs` · `AnalysisJobMessage` | Session API → Analysis Worker | `job_id`, `transcript_key`, `source_type`, and `role_map`, with audio or YouTube metadata as applicable. The API publishes directly for uploaded transcripts with known roles. Publishing after role confirmation and worker consumption are planned. |
+| `job.events` · `JobEventMessage` | Workers → Session API | `job_id`, `stage`, `status`, optional `error`, and `data` for object references. The API consumer is implemented and tested with simulated deliveries. |
+
+## Storage and progress rules
+
+- Write the object to S3 before sending its key in a message. The API stores uploaded media at `raw/{job_id}/media` and uploaded transcripts at `transcripts/{job_id}.json`.
+- A transcript is a JSON array of turns with `id`, `speaker`, `text`, `start_time`, and `end_time`. Turn times are relative to the excerpt start, in seconds. YouTube quote timestamps add `excerpt_start_seconds` to the turn start.
+- Queued stages and `waiting_role_confirmation` use `waiting`. Processing stages use `running`. `completed` uses `finished`. A failure uses `status: "failed"` with a reason in `error`. For failures tied to a specific processing stage, report that stage so the API can discard stale failures.
+- A transcript-ready event includes `data.transcript_key`. A completion event can include `data.result_key`, which the API records for later retrieval.
+- The event consumer acknowledges valid deliveries after SQLite processing. Duplicate or late events preserve newer progress, and unknown job IDs do not create jobs. The consumer rejects malformed events and reconnects without acknowledging a delivery if a transient database failure interrupts processing.
+
+Example transcript-ready event:
+
+```json
+{
+  "job_id": "job-123",
+  "stage": "waiting_role_confirmation",
+  "status": "waiting",
+  "data": {"transcript_key": "transcripts/job-123.json"}
+}
+```
+
+## Verification and maintenance
+
+Latest verification: 26 automated tests passed. Live RabbitMQ and SeaweedFS checks are pending.
+
+Run the local automated suite from the project root:
+
+```bash
+python -m pytest -q tests/test_session_submission.py tests/test_session_events_consumer.py tests/test_schemas.py
+```
+
+[API routes](session_api/main.py) · [SQLite persistence](session_api/db.py) · [Event consumer](session_api/events_consumer.py) · [Submission tests](tests/test_session_submission.py)
+
+Update the roadmap, current capabilities, verification status, and next task in the same change that advances the project. When a queue, field, file format, or status transition changes, update the affected contracts and tests alongside the implementation.
