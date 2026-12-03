@@ -4,14 +4,14 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 
 ## Project status
 
-**Milestone 2 is in progress.** The Session API step is complete and verified with simulated worker events. The Analysis Worker has result models and a citation verifier. The next task is to **connect a mock LLM to the verifier and assemble results with YouTube playback links**.
+**Milestone 2 is in progress.** The Session API step is complete and verified with simulated worker events. The Analysis Worker can assemble verified results with the mock model and has an OpenAI adapter tested with mocked HTTP. The next task is to **handle a job by loading its transcript from SeaweedFS, saving the result, and publishing progress events**.
 
 | Step | Scope | Status |
 |---|---|---|
 | 0 | Choose three excerpts and record their metadata in [excerpts.json](data/excerpts.json). | Complete |
 | 1 | Set up RabbitMQ, SeaweedFS, and shared message models. | Implemented. Live infrastructure tests are pending. |
 | 2 | Build the Session API and SQLite persistence. | Complete. An automated test covers media submission, transcript retrieval, speaker-role confirmation, analysis dispatch, and result retrieval under the same job ID. |
-| 3 | Build the Analysis Worker with a mock LLM and verify citations against client turns. | In progress. Result models and citation verification are implemented. Mock analysis, result storage, and queue consumption remain. |
+| 3 | Build the Analysis Worker with a mock LLM and verify citations against client turns. | In progress. Mock analysis, result assembly, and a provider adapter are implemented. Result storage, progress publication, and queue consumption remain. |
 | 4 | Build the FFmpeg Media Worker and verify clipping and playback with synthetic media. | Planned |
 | 5 | Build the Transcription Worker with mock Deepgram and run all four Python services together in Compose. | Planned |
 | 6 | Connect real Deepgram and LLM providers and demonstrate both input paths in Requestly. | Planned |
@@ -24,7 +24,8 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 - Retrieve an uploaded transcript immediately, or retrieve a media transcript after its ready event has been processed.
 - Confirm speaker roles for a media transcript and queue it for analysis with its transcript and audio references.
 - Retrieve a stored analysis result after a completion event records its object key.
-- Verify proposed citations against client turns in code, with unit tests covering supported and unsupported quotes. The verifier is ready to be integrated into the Analysis Worker.
+- Verify proposed citations against client turns during result assembly, with unit tests covering supported and unsupported quotes.
+- Run analysis locally with the mock model, discard unsupported citations, and attach timestamped YouTube playback links for transcript submissions.
 
 The automated API suite uses real SQLite and mocked RabbitMQ and SeaweedFS connections. The workers and the complete processing pipeline remain to be built.
 
@@ -94,16 +95,20 @@ Example transcript-ready event:
 
 The [analysis models](analysis_worker/schemas.py) define a result with `job_id`, `findings`, and `follow_up_questions`. Findings include an ID, topic, summary, and a kind of `happiness`, `sadness`, or `change`. Follow-up questions include an ID and question text. Each returned item has at least one verified quote in `evidence`.
 
-The model proposes a `turn_id` and exact quote text. The [citation verifier](analysis_worker/verifier.py) accepts it only when the ID identifies one turn, the role map assigns the speaker to `client`, and the quote is a nonblank substring of the turn. Verified evidence uses the source turn's start and end times. YouTube playback links will be added during result assembly.
+The model proposes a `turn_id` and exact quote text. The [citation verifier](analysis_worker/verifier.py) accepts it only when the ID identifies one turn, the role map assigns the speaker to `client`, and the quote is a nonblank substring of the turn. Verified evidence uses the source turn's start and end times. Transcript submissions with a YouTube source receive playback links during result assembly.
+
+The [analysis pipeline](analysis_worker/analysis.py) validates every proposal against `AnalysisProposal`, including nested fields. A format error gets one retry with field-level feedback. A second format error raises a job-safe error for the future worker handler. Unsupported citations are removed separately, and items without evidence are omitted.
+
+The [provider adapter](analysis_worker/llm.py) defaults to `USE_MOCK_LLM=true`. To enable OpenAI Chat Completions with strict Structured Outputs locally, set `USE_MOCK_LLM=false` and `LLM_API_KEY` in the Git-ignored `.env`. The tracked [environment example](.env.example) contains blank key values. Deployments can inject the same settings through the process environment. The model for the Analysis Worker is selected by `ANALYSIS_LLM_MODEL` in [project_models.py](project_models.py). Real mode sends turn IDs, labels, text, and the role map to OpenAI. The adapter's request and response handling have been tested with mocked HTTP.
 
 ## Verification and maintenance
 
-Latest verification: 42 automated tests passed, including citation verification and the full Session API media flow with simulated worker events. Live RabbitMQ and SeaweedFS checks are pending.
+Latest verification: 49 automated tests passed, including format retries, citation verification, the mocked OpenAI adapter, and the full Session API media flow with simulated worker events. Live service checks are pending.
 
 Run the local automated suite from the project root:
 
 ```bash
-python -m pytest -q tests/test_analysis_verifier.py tests/test_session_submission.py tests/test_session_events_consumer.py tests/test_schemas.py
+python -m pytest -q tests/test_analysis.py tests/test_analysis_verifier.py tests/test_session_submission.py tests/test_session_events_consumer.py tests/test_schemas.py
 ```
 
 [API routes](session_api/main.py) · [SQLite persistence](session_api/db.py) · [Event consumer](session_api/events_consumer.py) · [Submission tests](tests/test_session_submission.py)

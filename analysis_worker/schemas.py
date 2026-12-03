@@ -2,18 +2,22 @@
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 FindingKind = Literal["happiness", "sadness", "change"]
 Seconds = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 
-class QuoteCandidate(BaseModel):
+class ProposalModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class QuoteCandidate(ProposalModel):
     turn_id: str
     text: str
 
 
-class FindingCandidate(BaseModel):
+class FindingCandidate(ProposalModel):
     id: str
     kind: FindingKind
     topic: str
@@ -21,13 +25,13 @@ class FindingCandidate(BaseModel):
     evidence: list[QuoteCandidate]
 
 
-class FollowUpQuestionCandidate(BaseModel):
+class FollowUpQuestionCandidate(ProposalModel):
     id: str
     question: str
     evidence: list[QuoteCandidate]
 
 
-class AnalysisProposal(BaseModel):
+class AnalysisProposal(ProposalModel):
     findings: list[FindingCandidate]
     follow_up_questions: list[FollowUpQuestionCandidate]
 
