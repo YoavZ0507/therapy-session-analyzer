@@ -4,14 +4,14 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 
 ## Project status
 
-**Milestone 2 is in progress.** The Session API step is complete and verified with simulated worker events. The Analysis Worker can assemble verified results with the mock model and has an OpenAI adapter tested with mocked HTTP. The next task is to **handle a job by loading its transcript from SeaweedFS, saving the result, and publishing progress events**.
+**Milestone 2 is in progress.** The Session API step is complete and verified with simulated worker events. The Analysis Worker can process one job, store a verified result, and publish progress through an injected publisher. The next task is to **connect the analysis handler to the RabbitMQ job consumer**.
 
 | Step | Scope | Status |
 |---|---|---|
 | 0 | Choose three excerpts and record their metadata in [excerpts.json](data/excerpts.json). | Complete |
 | 1 | Set up RabbitMQ, SeaweedFS, and shared message models. | Implemented. Live infrastructure tests are pending. |
 | 2 | Build the Session API and SQLite persistence. | Complete. An automated test covers media submission, transcript retrieval, speaker-role confirmation, analysis dispatch, and result retrieval under the same job ID. |
-| 3 | Build the Analysis Worker with a mock LLM and verify citations against client turns. | In progress. Mock analysis, result assembly, and a provider adapter are implemented. Result storage, progress publication, and queue consumption remain. |
+| 3 | Build the Analysis Worker with a mock LLM and verify citations against client turns. | In progress. Mock analysis, the provider adapter, and single-job processing with result storage and event publication are implemented. Queue consumption and the submission-to-result test remain. |
 | 4 | Build the FFmpeg Media Worker and verify clipping and playback with synthetic media. | Planned |
 | 5 | Build the Transcription Worker with mock Deepgram and run all four Python services together in Compose. | Planned |
 | 6 | Connect real Deepgram and LLM providers and demonstrate both input paths in Requestly. | Planned |
@@ -26,6 +26,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 - Retrieve a stored analysis result after a completion event records its object key.
 - Verify proposed citations against client turns during result assembly, with unit tests covering supported and unsupported quotes.
 - Run analysis locally with the mock model, discard unsupported citations, and attach timestamped YouTube playback links for transcript submissions.
+- Process one analysis job using the S3 storage interface and an injected event publisher. A retry can reuse an already stored result.
 
 The automated API suite uses real SQLite and mocked RabbitMQ and SeaweedFS connections. The workers and the complete processing pipeline remain to be built.
 
@@ -67,7 +68,7 @@ Each job keeps its `job_id` throughout processing. The [Pydantic message models]
 | `media.jobs` · `MediaJobMessage` | Session API → Media Worker | `job_id`, `media_key`, `media_kind`, cutting times, and `action`. The API publishes `prepare` messages. Worker consumption and `clip_quotes` processing are planned. |
 | `transcribe.jobs` · `TranscribeJobMessage` | Media Worker → Transcription Worker | `job_id` and `audio_key`. The message model and queue name are defined. Both workers are planned. |
 | `analysis.jobs` · `AnalysisJobMessage` | Session API → Analysis Worker | `job_id`, `transcript_key`, `source_type`, and `role_map`, with audio or YouTube metadata as applicable. The API publishes for uploaded transcripts with known roles and for media sessions after role confirmation. Worker consumption is planned. |
-| `job.events` · `JobEventMessage` | Workers → Session API | `job_id`, `stage`, `status`, optional `error`, and `data` for object references. The API consumer is implemented and tested with simulated deliveries. |
+| `job.events` · `JobEventMessage` | Workers → Session API | `job_id`, `stage`, `status`, optional `error`, and `data` for object references. The API consumer and the analysis job handler are tested with simulated deliveries and publication. |
 
 ## Storage and progress rules
 
@@ -97,18 +98,20 @@ The [analysis models](analysis_worker/schemas.py) define a result with `job_id`,
 
 The model proposes a `turn_id` and exact quote text. The [citation verifier](analysis_worker/verifier.py) accepts it only when the ID identifies one turn, the role map assigns the speaker to `client`, and the quote is a nonblank substring of the turn. Verified evidence uses the source turn's start and end times. Transcript submissions with a YouTube source receive playback links during result assembly.
 
-The [analysis pipeline](analysis_worker/analysis.py) validates every proposal against `AnalysisProposal`, including nested fields. A format error gets one retry with field-level feedback. A second format error raises a job-safe error for the future worker handler. Unsupported citations are removed separately, and items without evidence are omitted.
+The [analysis pipeline](analysis_worker/analysis.py) validates every proposal against `AnalysisProposal`, including nested fields. A format error gets one retry with field-level feedback. Unsupported citations are removed separately, and items without evidence are omitted.
+
+The [analysis job handler](analysis_worker/jobs.py) publishes `analyzing` with `running` before a new analysis and saves the result to `results/{job_id}.json` before publishing `completed` with `finished` and `data.result_key`. If a publish fails after the write, a later attempt can read the stored result and publish completion again. An invalid stored transcript or a second model-format error produces an event with `stage: "analyzing"`, `status: "failed"`, and a failure reason for the API. Other storage and publication failures propagate to the caller for retry.
 
 The [provider adapter](analysis_worker/llm.py) defaults to `USE_MOCK_LLM=true`. To enable OpenAI Chat Completions with strict Structured Outputs locally, set `USE_MOCK_LLM=false` and `LLM_API_KEY` in the Git-ignored `.env`. The tracked [environment example](.env.example) contains blank key values. Deployments can inject the same settings through the process environment. The model for the Analysis Worker is selected by `ANALYSIS_LLM_MODEL` in [project_models.py](project_models.py). Real mode sends turn IDs, labels, text, and the role map to OpenAI. The adapter's request and response handling have been tested with mocked HTTP.
 
 ## Verification and maintenance
 
-Latest verification: 49 automated tests passed, including format retries, citation verification, the mocked OpenAI adapter, and the full Session API media flow with simulated worker events. Live service checks are pending.
+Latest verification: 56 automated tests passed, including processing and replaying an analysis job with mocked storage and event publication. Live service checks are pending.
 
 Run the local automated suite from the project root:
 
 ```bash
-python -m pytest -q tests/test_analysis.py tests/test_analysis_verifier.py tests/test_session_submission.py tests/test_session_events_consumer.py tests/test_schemas.py
+python -m pytest -q tests/test_analysis.py tests/test_analysis_jobs.py tests/test_analysis_verifier.py tests/test_session_submission.py tests/test_session_events_consumer.py tests/test_schemas.py
 ```
 
 [API routes](session_api/main.py) · [SQLite persistence](session_api/db.py) · [Event consumer](session_api/events_consumer.py) · [Submission tests](tests/test_session_submission.py)
