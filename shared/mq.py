@@ -9,7 +9,7 @@ from typing import Callable, Type, TypeVar
 
 import pika
 from pika.adapters.blocking_connection import BlockingChannel
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from shared.schemas import ALL_QUEUES
 
@@ -97,22 +97,30 @@ def consume_queue(
     on_permanent_failure: Callable[[ModelT | None, bytes, Exception], None] | None = None,
     max_retries: int = 3,
 ) -> None:
-    """Consume messages with prefetch=1, manual ack, and bounded header-based retries."""
-    connection = connect_with_retry()
-    channel = connection.channel()
-    declare_queues(channel)
-    channel.basic_qos(prefetch_count=1)
+    """Consume messages with manual acknowledgments.
+
+    When max_retries is zero, handler errors propagate and closing the connection
+    leaves the delivery available for redelivery.
+    """
 
     def _callback(ch: BlockingChannel, method, properties, body: bytes) -> None:
-        parsed: ModelT | None = None
-        retries = int((properties.headers or {}).get("x-retries", 0))
         try:
             parsed = model_cls.model_validate_json(body)
+        except ValidationError as exc:
+            logger.warning("Rejected invalid message on %s at delivery %s", queue_name, method.delivery_tag)
+            if on_permanent_failure is not None:
+                on_permanent_failure(None, body, exc)
+            ch.basic_reject(delivery_tag=method.delivery_tag, requeue=False)
+            return
+
+        try:
             handler(parsed)
-            ch.basic_ack(delivery_tag=method.delivery_tag)
         except Exception as exc:  # noqa: BLE001 - worker loop must classify retry vs permanent failure
+            if max_retries == 0:
+                raise
+            retries = int((properties.headers or {}).get("x-retries", 0))
             logger.exception("Error processing message on %s (attempt %s)", queue_name, retries + 1)
-            if parsed is not None and retries + 1 < max_retries:
+            if retries + 1 < max_retries:
                 publish_message(
                     queue_name,
                     parsed,
@@ -121,8 +129,12 @@ def consume_queue(
                 )
             elif on_permanent_failure is not None:
                 on_permanent_failure(parsed, body, exc)
-            ch.basic_ack(delivery_tag=method.delivery_tag)
+        ch.basic_ack(delivery_tag=method.delivery_tag)
 
-    channel.basic_consume(queue=queue_name, on_message_callback=_callback, auto_ack=False)
-    logger.info("Listening on queue '%s'", queue_name)
-    channel.start_consuming()
+    with connect_with_retry() as connection:
+        channel = connection.channel()
+        declare_queues(channel)
+        channel.basic_qos(prefetch_count=1)
+        channel.basic_consume(queue=queue_name, on_message_callback=_callback, auto_ack=False)
+        logger.info("Listening on queue '%s'", queue_name)
+        channel.start_consuming()
