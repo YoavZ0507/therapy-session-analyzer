@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import pika
 import pytest
+from botocore.exceptions import ClientError
 from fastapi.testclient import TestClient
 
 from session_api.db import apply_job_event
@@ -349,6 +350,69 @@ def test_worker_failure_reason_is_saved_and_final(setup_api):
     assert response.status_code == 200
     status = response.json()
     assert (status["stage"], status["status"], status["error"]) == ("failed", "failed", "Analysis unavailable")
+
+
+def test_media_transcript_is_available_to_its_owner_when_worker_reports_ready(setup_api):
+    client, db_path, storage, _ = setup_api
+    submission = post_sessions(client, [MEDIA], ("recording", ("video.mp4", b"sample", "video/mp4")))
+    assert submission.status_code == 202
+    job_id = submission.json()[0]["job_id"]
+    url = f"/sessions/{job_id}/transcript"
+
+    waiting = client.get(url, headers=OWNER_HEADER)
+    assert waiting.status_code == 409
+    assert waiting.json() == {"detail": "Transcript is not available."}
+
+    transcript_key = f"transcripts/{job_id}.json"
+    apply_job_event(
+        db_path,
+        JobEventMessage(
+            job_id=job_id, stage=JobStage.WAITING_ROLE_CONFIRMATION, status=JobStatus.WAITING,
+            data={"transcript_key": transcript_key},
+        ),
+    )
+    other_owner = client.get(url, headers={"X-Owner-ID": "reviewer-2"})
+    unknown = client.get("/sessions/unknown/transcript", headers=OWNER_HEADER)
+    assert other_owner.status_code == unknown.status_code == 404
+    assert other_owner.json() == unknown.json() == {"detail": "Session not found."}
+    storage.get_json.assert_not_called()
+
+    storage.get_json.return_value = TRANSCRIPT["turns"]
+    ready = client.get(url, headers=OWNER_HEADER)
+    assert ready.status_code == 200
+    assert ready.json() == TRANSCRIPT["turns"]
+    storage.get_json.assert_called_once_with(transcript_key)
+
+
+def test_uploaded_transcript_can_be_read_before_analysis(setup_api):
+    client, _, storage, _ = setup_api
+    submission = post_sessions(client, [TRANSCRIPT])
+    assert submission.status_code == 202
+    job_id = submission.json()[0]["job_id"]
+    storage.get_json.return_value = storage.put_json.call_args.args[1]
+
+    response = client.get(f"/sessions/{job_id}/transcript", headers=OWNER_HEADER)
+
+    assert response.status_code == 200
+    assert response.json() == TRANSCRIPT["turns"]
+    storage.get_json.assert_called_once_with(f"transcripts/{job_id}.json")
+
+
+@pytest.mark.parametrize("invalid_content", [False, True])
+def test_transcript_storage_errors_return_bad_gateway(setup_api, invalid_content):
+    client, _, storage, _ = setup_api
+    submission = post_sessions(client, [TRANSCRIPT])
+    assert submission.status_code == 202
+    job_id = submission.json()[0]["job_id"]
+    if invalid_content:
+        storage.get_json.return_value = [{"text": "Missing turn metadata"}]
+    else:
+        storage.get_json.side_effect = ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+
+    response = client.get(f"/sessions/{job_id}/transcript", headers=OWNER_HEADER)
+
+    assert response.status_code == 502
+    assert response.json() == {"detail": "Could not retrieve the stored transcript."}
 
 
 def test_queue_publisher_requires_broker_confirmation_for_submissions(monkeypatch):

@@ -1,6 +1,7 @@
 """FastAPI entry point for session submission and status."""
 
 import json
+import logging
 import os
 from collections.abc import Callable
 from contextlib import asynccontextmanager
@@ -9,16 +10,22 @@ from pathlib import Path
 from threading import Event, Thread
 from typing import Annotated
 
+from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request
+from pydantic import TypeAdapter
 from starlette.concurrency import run_in_threadpool
 
 from shared.mq import publish_message
 from shared.s3 import S3Storage
+from shared.schemas import Turn
 
 from . import db
 from .events_consumer import consume_job_events
 from .schemas import SessionStatus, SubmissionResult
 from .submission import Publisher, submit_sessions
+
+logger = logging.getLogger(__name__)
+transcript_adapter = TypeAdapter(list[Turn])
 
 
 async def read_owner_id(value: Annotated[str, Header(alias="X-Owner-ID", min_length=1)]) -> str:
@@ -90,6 +97,22 @@ def create_app(
         if job is None:
             raise HTTPException(404, "Session not found.")
         return job
+
+    @app.get("/sessions/{job_id}/transcript")
+    def get_transcript(job_id: str, owner_id: OwnerId) -> list[Turn]:
+        reference = db.get_transcript_reference(db_path, owner_id, job_id)
+        if reference is None:
+            raise HTTPException(404, "Session not found.")
+        transcript_key = reference["transcript_key"]
+        if transcript_key is None:
+            raise HTTPException(409, "Transcript is not available.")
+
+        try:
+            transcript = storage_factory().get_json(transcript_key)
+            return transcript_adapter.validate_python(transcript)
+        except (BotoCoreError, ClientError, OSError, ValueError) as exc:
+            logger.warning("Could not read transcript for job %s (%s)", job_id, type(exc).__name__)
+            raise HTTPException(502, "Could not retrieve the stored transcript.") from exc
 
     return app
 

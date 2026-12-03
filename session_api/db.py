@@ -143,3 +143,12 @@ def get_job(path: Path, owner_id: str, job_id: str) -> SessionStatus | None:
             (owner_id, job_id),
         ).fetchone()
         return SessionStatus.model_validate(dict(row)) if row is not None else None
+
+
+def get_transcript_reference(path: Path, owner_id: str, job_id: str) -> sqlite3.Row | None:
+    with closing(sqlite3.connect(path)) as connection:
+        connection.row_factory = sqlite3.Row
+        return connection.execute(
+            "SELECT transcript_key FROM jobs WHERE owner_id = ? AND job_id = ?",
+            (owner_id, job_id),
+        ).fetchone()
