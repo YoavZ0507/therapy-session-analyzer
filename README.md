@@ -4,7 +4,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 
 ## Project status
 
-**Milestone 2 is in progress.** The Session API and Analysis Worker steps are complete for the mock-backed transcript flow. The Media Worker can prepare one media job and dispatch transcription through an injected publisher. The next task is to **handle quote clipping using the prepared excerpt audio**.
+**Milestone 2 is in progress.** The Session API and Analysis Worker steps are complete for the mock-backed transcript flow. The Media Worker can prepare media, dispatch transcription, and cut verified quote clips in offline tests. The next task is to **connect the media handler to the RabbitMQ consumer and test dispatch with mocks**.
 
 | Step | Scope | Status |
 |---|---|---|
@@ -12,7 +12,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 | 1 | Set up RabbitMQ, SeaweedFS, and shared message models. | Implemented. Live infrastructure tests are pending. |
 | 2 | Build the Session API and SQLite persistence. | Complete. An automated test covers media submission, transcript retrieval, speaker-role confirmation, analysis dispatch, and result retrieval under the same job ID. |
 | 3 | Build the Analysis Worker with a mock LLM and verify citations against client turns. | Complete with mocks. The transcript submission-to-result test runs both consumers and checks the stored result, final job status, verified quote, and playback link. |
-| 4 | Build the FFmpeg Media Worker and verify clipping and playback with synthetic media. | In progress. Media preparation, artifact storage, and transcription dispatch are tested with mocks. Quote clipping, queue consumption, and live FFmpeg verification remain. |
+| 4 | Build the FFmpeg Media Worker and verify clipping and playback with synthetic media. | In progress. Media preparation, transcription dispatch, and quote clipping are tested with mocks. Queue consumption, playback integration, and live FFmpeg verification remain. |
 | 5 | Build the Transcription Worker with mock Deepgram and run all four Python services together in Compose. | Planned |
 | 6 | Connect real Deepgram and LLM providers and demonstrate both input paths in Requestly. | Planned |
 
@@ -32,6 +32,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 - Submit a transcript to the API and retrieve a finished result produced by the Analysis Worker with the mock LLM in the automated suite.
 - Build and run a Media Worker audio extraction command through an injectable FFmpeg interface. Tests simulate the process and its file output.
 - Prepare one media job with simulated FFmpeg and storage, then publish a transcription task that references the stored WAV file.
+- Cut multiple quote clips from one excerpt WAV and return their object keys. The handler validates the time ranges and quote IDs before accessing storage.
 
 The automated API suite uses real SQLite and mocked RabbitMQ and SeaweedFS connections. The Media Worker consumer, the Transcription Worker, and the complete processing pipeline remain to be built.
 
@@ -70,7 +71,7 @@ Each job keeps its `job_id` throughout processing. The [Pydantic message models]
 
 | Queue and model | Producer → Consumer | Payload and current behavior |
 |---|---|---|
-| `media.jobs` · `MediaJobMessage` | Session API → Media Worker | `job_id`, `media_key`, `media_kind`, cutting times, and `action`. The API publishes `prepare` messages. Worker consumption and `clip_quotes` processing are planned. |
+| `media.jobs` · `MediaJobMessage` | Session API → Media Worker | The API publishes `prepare` messages with the uploaded file key and any cutting times. The handler also supports `clip_quotes` with `media_key` pointing to excerpt audio and `quote_clips` containing IDs and time ranges. Queue consumption and a producer for `clip_quotes` are planned. |
 | `transcribe.jobs` · `TranscribeJobMessage` | Media Worker → Transcription Worker | `job_id` and `audio_key`. The media preparation handler publishes after saving the audio. The media queue consumer and the Transcription Worker are planned. |
 | `analysis.jobs` · `AnalysisJobMessage` | Session API → Analysis Worker | `job_id`, `transcript_key`, `source_type`, and `role_map`, with audio or YouTube metadata as applicable. The API publishes for uploaded transcripts with known roles and for media sessions after role confirmation. The worker validates and consumes these messages. |
 | `job.events` · `JobEventMessage` | Workers → Session API | `job_id`, `stage`, `status`, optional `error`, and `data` for object references. The API consumer and the analysis job handler are tested with simulated deliveries and publication. |
@@ -84,6 +85,8 @@ Each job keeps its `job_id` throughout processing. The [Pydantic message models]
 - The event consumer acknowledges valid deliveries after SQLite processing. Duplicate or late events preserve newer progress, and unknown job IDs do not create jobs. The consumer rejects malformed events and reconnects without acknowledging a delivery if a transient database failure interrupts processing.
 
 The [media preparation handler](media_worker/jobs.py) publishes `processing_media` with `running`. It stores an excerpt cut from a full upload at `media/{job_id}/excerpt.mp4` and uses the original key for a pre-cut upload. It extracts mono PCM WAV audio from the excerpt and stores it at `audio/{job_id}.wav`. After storage succeeds, it publishes `TranscribeJobMessage` and then reports `queued_transcription` with both `data.audio_key` and `data.excerpt_media_key`. Media processing failures report `failed`. Storage and publication errors propagate to the caller.
+
+For `clip_quotes`, each `QuoteClipRequest` supplies a unique `quote_id` and excerpt-relative seconds satisfying `0 <= start_time < end_time`. The handler downloads the excerpt WAV once, creates the requested clips, and stores them at `quotes/{job_id}/{encoded_quote_id}.wav`. It returns a mapping from the original quote IDs to their stored keys. The API playback integration is planned.
 
 Example transcript-ready event:
 
@@ -115,7 +118,7 @@ The [provider adapter](analysis_worker/llm.py) defaults to `USE_MOCK_LLM=true`. 
 
 ## Verification and maintenance
 
-Latest verification: 81 automated tests passed, including media preparation, storage before transcription dispatch, and simulated processing and infrastructure failures. Real FFmpeg clipping accuracy and live service checks are pending.
+Latest verification: 89 automated tests passed, including media preparation and quote clipping with mocked FFmpeg and storage. Real FFmpeg clipping accuracy and live service checks are pending.
 
 Run the local automated suite from the project root:
 

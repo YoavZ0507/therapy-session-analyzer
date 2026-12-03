@@ -1,4 +1,4 @@
-"""Test a media preparation job with fake storage, FFmpeg, and publication."""
+"""Test media preparation and quote clipping with fake external dependencies."""
 
 import subprocess
 from pathlib import Path
@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from media_worker.ffmpeg import FFmpeg
+from media_worker.ffmpeg import FFmpeg, FFmpegError
 from media_worker.jobs import process_media_job
 from shared.s3 import S3Storage
 from shared.schemas import (
@@ -17,6 +17,7 @@ from shared.schemas import (
     JobStatus,
     MediaJobMessage,
     MediaKind,
+    QuoteClipRequest,
     TranscribeJobMessage,
 )
 
@@ -156,3 +157,108 @@ def test_storage_or_dispatch_failure_never_reports_queued_transcription(media_st
         publish.assert_called_once()
         assert publish.call_args.args[1].stage == JobStage.PROCESSING_MEDIA
         assert AUDIO_KEY not in objects
+
+
+def test_clip_quotes_downloads_audio_once_and_stores_each_output(media_storage):
+    storage, objects = media_storage
+    objects[AUDIO_KEY] = b"prepared audio"
+    publish = Mock()
+    commands = []
+
+    def extract(command, **_kwargs):
+        source = Path(command[command.index("-i") + 1])
+        assert source.read_bytes() == b"prepared audio"
+        commands.append(command)
+        Path(command[-1]).write_bytes(f"cut {len(commands)}".encode())
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    job = MediaJobMessage(
+        job_id="job-1", media_key=AUDIO_KEY, action="clip_quotes",
+        quote_clips=[
+            QuoteClipRequest(quote_id="q1", start_time=15.5, end_time=19.75),
+            QuoteClipRequest(quote_id="q2/part", start_time=0, end_time=2),
+        ],
+    )
+
+    keys = process_media_job(job, storage, publish, FFmpeg(run=extract))
+
+    assert keys == {"q1": "quotes/job-1/q1.wav", "q2/part": "quotes/job-1/q2%2Fpart.wav"}
+    assert objects[keys["q1"]] == b"cut 1"
+    assert objects[keys["q2/part"]] == b"cut 2"
+    storage.download_file.assert_called_once()
+    assert storage.download_file.call_args.args[0] == AUDIO_KEY
+    assert [command[8:12] for command in commands] == [
+        ["-ss", "15.5", "-t", "4.25"], ["-ss", "0.0", "-t", "2.0"],
+    ]
+    assert commands[0][7] == commands[1][7]
+    publish.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("quote_clips", "error"),
+    [
+        ([QuoteClipRequest(quote_id="q1", start_time=10, end_time=5)], "finite times"),
+        ([QuoteClipRequest(quote_id="q1", start_time=5, end_time=5)], "finite times"),
+        ([QuoteClipRequest(quote_id="q1", start_time=1, end_time=float("inf"))], "finite times"),
+        ([QuoteClipRequest(quote_id=" ", start_time=0, end_time=1)], "non-blank quote_id"),
+        (
+            [
+                QuoteClipRequest(quote_id="q1", start_time=0, end_time=1),
+                QuoteClipRequest(quote_id="q1", start_time=2, end_time=3),
+            ],
+            "unique",
+        ),
+    ],
+    ids=["inverted", "empty-range", "infinite", "blank-id", "duplicate-id"],
+)
+def test_invalid_quote_request_fails_before_download_or_ffmpeg(media_storage, quote_clips, error):
+    storage, _ = media_storage
+    publish = Mock()
+    run = Mock()
+    job = MediaJobMessage(job_id="job-1", action="clip_quotes", media_key=AUDIO_KEY, quote_clips=quote_clips)
+
+    with pytest.raises(ValueError, match=error):
+        process_media_job(job, storage, publish, FFmpeg(run=run))
+
+    assert storage.mock_calls == []
+    run.assert_not_called()
+    publish.assert_not_called()
+
+
+def test_ffmpeg_failure_in_quote_batch_leaves_no_clips_uploaded(media_storage):
+    storage, objects = media_storage
+    objects[AUDIO_KEY] = b"prepared audio"
+    publish = Mock()
+
+    def simulate_cut(command, **_kwargs):
+        if runner.call_count == 1:
+            Path(command[-1]).write_bytes(b"first cut")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    runner = Mock(side_effect=simulate_cut)
+    job = MediaJobMessage(
+        job_id="job-1", action="clip_quotes", media_key=AUDIO_KEY,
+        quote_clips=[
+            QuoteClipRequest(quote_id="q1", start_time=1, end_time=2),
+            QuoteClipRequest(quote_id="q2", start_time=3, end_time=4),
+        ],
+    )
+
+    with pytest.raises(FFmpegError, match="did not produce"):
+        process_media_job(job, storage, publish, FFmpeg(run=runner))
+
+    assert runner.call_count == 2
+    storage.upload_file.assert_not_called()
+    publish.assert_not_called()
+
+
+def test_empty_quote_job_returns_empty_mapping_without_external_calls(media_storage):
+    storage, _ = media_storage
+    publish = Mock()
+    run = Mock()
+    job = MediaJobMessage(job_id="job-1", action="clip_quotes", media_key=AUDIO_KEY)
+
+    assert process_media_job(job, storage, publish, FFmpeg(run=run)) == {}
+    assert storage.mock_calls == []
+    publish.assert_not_called()
+    run.assert_not_called()

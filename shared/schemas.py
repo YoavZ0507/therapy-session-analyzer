@@ -85,7 +85,7 @@ class QuoteClipRequest(BaseModel):
 
 
 class MediaJobMessage(BaseModel):
-    """RabbitMQ payload sent to the FFmpeg media worker."""
+    """Media worker job. For clip_quotes, media_key points to the prepared excerpt audio."""
 
     job_id: str
     action: str = "prepare"  # "prepare" or "clip_quotes"

@@ -1,8 +1,10 @@
-"""Prepare media artifacts and dispatch a transcription job."""
+"""Prepare media artifacts and cut clips for verified quotes."""
 
 from collections.abc import Callable
+from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import quote
 
 from pydantic import BaseModel
 
@@ -28,11 +30,13 @@ def process_media_job(
     storage: S3Storage,
     publish: Publisher,
     ffmpeg: FFmpeg | None = None,
-) -> None:
-    if job.action != "prepare":
-        raise ValueError(f"Unsupported media job action: {job.action}")
+) -> dict[str, str] | None:
     if ffmpeg is None:
         ffmpeg = FFmpeg()
+    if job.action == "clip_quotes":
+        return _clip_quotes(job, storage, ffmpeg)
+    if job.action != "prepare":
+        raise ValueError(f"Unsupported media job action: {job.action}")
 
     publish(
         QUEUE_JOB_EVENTS,
@@ -79,3 +83,36 @@ def process_media_job(
             data={"audio_key": audio_key, "excerpt_media_key": excerpt_key},
         ),
     )
+    return None
+
+
+def _clip_quotes(job: MediaJobMessage, storage: S3Storage, ffmpeg: FFmpeg) -> dict[str, str]:
+    quote_ids = set()
+    for clip in job.quote_clips:
+        if not clip.quote_id.strip():
+            raise ValueError("Each quote clip requires a non-blank quote_id.")
+        if clip.quote_id in quote_ids:
+            raise ValueError("Quote IDs must be unique within a clipping job.")
+        quote_ids.add(clip.quote_id)
+        if not (isfinite(clip.start_time) and isfinite(clip.end_time) and 0 <= clip.start_time < clip.end_time):
+            raise ValueError("Quote clips require finite times with 0 <= start_time < end_time.")
+    if not quote_ids:
+        return {}
+
+    with TemporaryDirectory(prefix="media-quotes-") as directory:
+        workspace = Path(directory)
+        source = workspace / "excerpt.wav"
+        storage.download_file(job.media_key, str(source))
+        output_files = {}
+        for index, clip in enumerate(job.quote_clips):
+            output_files[clip.quote_id] = ffmpeg.extract_audio(
+                source, workspace / f"quote-{index}.wav", media_kind=MediaKind.FULL,
+                start_seconds=clip.start_time, duration_seconds=clip.end_time - clip.start_time,
+            )
+
+        output_keys = {}
+        for quote_id, output_file in output_files.items():
+            key = f"quotes/{job.job_id}/{quote(quote_id, safe='')}.wav"
+            storage.upload_file(str(output_file), key)
+            output_keys[quote_id] = key
+        return output_keys
