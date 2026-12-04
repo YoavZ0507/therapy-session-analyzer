@@ -13,7 +13,8 @@ import httpx
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-HEADERS = {"X-Owner-ID": "recovery-reviewer"}
+HEADERS = {"Authorization": "Bearer recovery-owner-token"}
+OTHER_HEADERS = {"Authorization": "Bearer recovery-other-token", "X-Owner-ID": "recovery-reviewer"}
 ROLE_MAP = {"Speaker 0": "therapist", "Speaker 1": "client"}
 WAIT_SECONDS = 120
 
@@ -137,15 +138,32 @@ def test_compose_recovers_same_job_after_worker_and_stack_restart(compose):
         assert quote["text"] == transcript[1]["text"]
         playback = quote["playback"]
         assert playback["type"] == "audio_clip"
-        clip = client.get(playback["url"]).raise_for_status()
+        link_path = f"{playback['url']}/link"
+        assert client.post(link_path, headers=OTHER_HEADERS).status_code == 404
+        signed_url = client.post(link_path).raise_for_status().json()["url"]
+        clip = httpx.get(signed_url, trust_env=False).raise_for_status()
         assert clip.headers["content-type"] == "audio/wav"
         with wave.open(BytesIO(clip.content)) as audio:
             assert audio.getnframes() / audio.getframerate() == pytest.approx(0.9)
+        assert client.get("/sessions", headers=OTHER_HEADERS).raise_for_status().json() == []
+        for private_path in (session_url, f"{session_url}/transcript", f"{session_url}/result", playback["url"]):
+            assert client.get(private_path, headers=OTHER_HEADERS).status_code == 404
 
+    api_logs_before_restart = compose("logs", "--no-color", "session-api").decode()
     compose("down")
     compose("up", "--build", "-d", timeout=600)
-    with httpx.Client(base_url=wait_for_api(compose), headers=HEADERS, timeout=10, trust_env=False) as client:
+    api_url = wait_for_api(compose)
+    with httpx.Client(base_url=api_url, headers=HEADERS, timeout=10, trust_env=False) as client:
         assert client.get(session_url).raise_for_status().json() == completed
         assert client.get(f"{session_url}/transcript").raise_for_status().json() == transcript
         assert client.get(f"{session_url}/result").raise_for_status().json() == result
         assert client.get(playback["url"]).raise_for_status().content == clip.content
+    signed_path = httpx.URL(signed_url).raw_path.decode()
+    assert httpx.get(f"{api_url}{signed_path}", trust_env=False).raise_for_status().content == clip.content
+
+    api_logs_after_restart = compose("logs", "--no-color", "session-api").decode()
+    signature = httpx.URL(signed_url).params["ticket"].rsplit(".", 1)[1]
+    for api_logs in (api_logs_before_restart, api_logs_after_restart):
+        assert "Application startup complete" in api_logs
+        for private_value in ("recovery-owner-token", "recovery-other-token", quote["text"], signature):
+            assert private_value not in api_logs

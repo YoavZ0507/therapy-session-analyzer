@@ -62,6 +62,11 @@ services:
     environment:
       <<: *python-environment
       SESSION_DB_PATH: /data/sessions.sqlite
+      SESSION_USER_1_ID: ${SESSION_USER_1_ID:-reviewer-1}
+      SESSION_USER_1_TOKEN: ${SESSION_USER_1_TOKEN:-}
+      SESSION_USER_2_ID: ${SESSION_USER_2_ID:-reviewer-2}
+      SESSION_USER_2_TOKEN: ${SESSION_USER_2_TOKEN:-}
+      CLIP_LINK_SIGNING_KEY: ${CLIP_LINK_SIGNING_KEY:-}
     ports:
       - "127.0.0.1:8000:8000"
     volumes:

@@ -4,7 +4,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 
 ## Project status
 
-**Milestone 3 recovery is verified in mock provider mode.** A new media job reaches role confirmation while the Analysis Worker is stopped, finishes under the same ID when it resumes, and retains its transcript, result, and quote clip after a full Compose restart. The next implementation task is **authenticating the two test users and enforcing ownership from their credentials**. Live Deepgram and OpenAI verification and the Requestly demo are pending.
+**Milestone 3 recovery is verified in mock provider mode.** The Session API authenticates two test users with bearer tokens and issues time-limited playback links to quote owners. The next task is verifying privacy in traces. Live Deepgram and OpenAI verification and the Requestly demo are pending.
 
 | Step | Scope | Status |
 |---|---|---|
@@ -16,12 +16,14 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 | 5 | Build the Transcription Worker with mock Deepgram and run all four Python services together in Compose. | Complete. All six containers started, both input paths reached a result, and a queued analysis job completed after the Analysis Worker was stopped and started. |
 | 6 | Connect Deepgram and OpenAI and demonstrate both input paths in Requestly. | Both adapters implemented and verified with simulated HTTP responses. Live provider verification and the Requestly demo are pending. |
 | 7 | Verify fresh Compose startup and recovery from worker and stack shutdown. | Verified with synthetic media and mock providers. The test uses the real broker, object store, database, and FFmpeg. |
-| 8 | Authenticate two test users, issue time-limited quote links, and verify logs and traces exclude secrets and private artifacts. | Pending. |
+| 8 | Authenticate two test users and enforce session ownership. | Implemented. Local tests cover invalid credentials, attempts to override the owner, cross-user access, and private data in submission errors. |
+| 9 | Issue time-limited quote links and verify privacy in logs and traces. | Signed playback verified locally and in Compose. Trace privacy verification is pending. |
 
 ## Current capabilities
 
 - Submit a single session or a batch of full media files, pre-cut clips, or transcripts with known speaker roles. Each valid item gets a job ID. Invalid items receive individual errors.
 - List an owner's sessions and read a job's stage, status, and failure reason.
+- Identify the owner of every session request from a bearer token. Two separately configured test users can submit and retrieve their own sessions.
 - Consume worker events from RabbitMQ and record progress, transcript keys, and result keys in SQLite.
 - Retrieve an uploaded transcript immediately, or retrieve a media transcript after its ready event has been processed.
 - Confirm speaker roles for a media transcript and queue it for analysis with its transcript and audio references.
@@ -36,7 +38,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 - Prepare one media job with simulated FFmpeg and storage, then publish a transcription task that references the stored WAV file.
 - Cut multiple quote clips from one excerpt WAV and return their object keys. The handler validates the time ranges and quote IDs before accessing storage.
 - Run `python -m media_worker` to consume media preparation and quote-clipping jobs with confirmed publication and bounded retries.
-- Retrieve a quote WAV through the owner-scoped API once the Media Worker has saved all requested clips.
+- Retrieve a quote WAV through the owner-scoped API or request a signed link that plays the saved clip for five minutes.
 - Produce a deterministic two-speaker transcript through the mock transcriber and load it with the same schema used by the Analysis Worker.
 - Send prepared WAV files to Deepgram in real provider mode and map its timestamped, speaker-labeled utterances to the shared transcript schema. The Deepgram and OpenAI adapters are tested together with synthetic input and simulated HTTP responses.
 - Process a transcription job, store its turns, and make them available for role confirmation through an injected event publisher.
@@ -62,7 +64,7 @@ Each image uses the repository root as its build context so it can copy the shar
 
 | Service | Dockerfile | Container command |
 |---|---|---|
-| Session API | [session_api/Dockerfile](session_api/Dockerfile) | `python -m uvicorn session_api.main:app --host 0.0.0.0 --port 8000` |
+| Session API | [session_api/Dockerfile](session_api/Dockerfile) | `python -m uvicorn session_api.main:app --host 0.0.0.0 --port 8000 --no-access-log` |
 | Media Worker | [media_worker/Dockerfile](media_worker/Dockerfile) | `python -m media_worker`. The image also installs FFmpeg. |
 | Transcription Worker | [transcription_worker/Dockerfile](transcription_worker/Dockerfile) | `python -m transcription_worker` |
 | Analysis Worker | [analysis_worker/Dockerfile](analysis_worker/Dockerfile) | `python -m analysis_worker` |
@@ -125,7 +127,7 @@ sequenceDiagram
 
 ## HTTP contract
 
-All current endpoints require `X-Owner-ID`. The caller supplies this identifier for local development. Authentication remains unimplemented.
+The API derives the caller's owner ID from `Authorization: Bearer <token>` on all owner-scoped `/sessions` routes. A missing or invalid bearer token returns `401` with `WWW-Authenticate: Bearer`. A valid caller gets `404` for another owner's job. The session list returns only jobs that belong to the authenticated caller. The signed playback route authenticates the link in its query string. API documentation remains available without credentials.
 
 | Implemented endpoint | Behavior |
 |---|---|
@@ -134,8 +136,26 @@ All current endpoints require `X-Owner-ID`. The caller supplies this identifier 
 | `GET /sessions/{job_id}` | Returns the title, source type, stage, status, and failure reason when present. |
 | `GET /sessions/{job_id}/transcript` | Returns a JSON array of `Turn` objects when the transcript is available. |
 | `GET /sessions/{job_id}/result` | Returns the stored analysis JSON object once the job is completed and a result key is available. The Analysis Worker result contract is described below. |
-| `GET /sessions/{job_id}/quotes/{quote_id}` | Returns the stored quote clip as `audio/wav`. Like the other session routes, this request requires `X-Owner-ID`. |
+| `GET /sessions/{job_id}/quotes/{quote_id}` | Returns the authenticated owner's stored quote clip as `audio/wav`. |
+| `POST /sessions/{job_id}/quotes/{quote_id}/link` | Checks ownership and clip readiness, then returns `url` and `expires_at` (UTC). The response is private and non-cacheable. |
+| `GET /sessions/{job_id}/quotes/{quote_id}/play?ticket=…` | Verifies the signed link and returns the stored `audio/wav`. A missing, expired, or altered ticket returns `403`. |
 | `POST /sessions/{job_id}/roles` | Accepts a JSON `role_map` for a session waiting for role confirmation. The keys must match the transcript's speaker labels, and each value must be `client` or `therapist`. Returns `202` with the current job status after confirmed dispatch. |
+
+### Two test users in Requestly
+
+Configure `SESSION_USER_1_ID`, `SESSION_USER_1_TOKEN`, `SESSION_USER_2_ID`, and `SESSION_USER_2_TOKEN` in the Git-ignored `.env`. See the blank token fields in [the environment example](.env.example). Set a different random token for each user and keep their owner IDs stable. To retain access to an existing session, use its recorded owner ID when configuring the corresponding user. A user slot with an empty token is disabled. Run `docker compose up -d session-api` after changing token settings so Compose applies the new environment.
+
+Create two Requestly environments or saved requests with the same API base URL and a different bearer token in each. Submit a session with one token and save the returned `job_id`. The same token can read `GET /sessions/{job_id}` and its artifacts, while the other token receives `404`. An extra `X-Owner-ID` header has no effect. Store the tokens in local Requestly settings and use placeholders in shared requests.
+
+The API keeps token digests in memory and stores only owner IDs in SQLite. The container disables Uvicorn access logging. Session error logs record the operation and exception type, with a job ID where available. Local tests check that submission errors containing a token, transcript text, or private URL do not write those values to application logs.
+
+### Open a quote clip in Requestly
+
+Set `CLIP_LINK_SIGNING_KEY` to a separate random value of at least 32 bytes in the Git-ignored `.env`, then run `docker compose up -d session-api` to apply it. Keep this value stable across restarts so existing links retain their remaining lifetime. The link endpoints return `503` when the key is absent.
+
+In an analysis result, find an `audio_clip` entry under a finding or follow-up question's `evidence`. Use the owner's bearer token to send a `POST` to its `playback.url` with `/link` appended. Open the returned `url` to play the existing WAV cut for that client turn. Anyone with the URL can play that clip until `expires_at`, so keep it private. For transcript-only sessions, open the timestamped YouTube URL from the result.
+
+### Session request details
 
 - **Media input.** Provide `title`, `source_type: "media"`, `media_kind`, and `file_field`. The value of `file_field` names the multipart file part. For `full`, also provide `start_seconds` and `duration_seconds`. For `clip`, attach the pre-cut file and omit the cutting times.
 - **Transcript input.** Provide `title`, `source_type: "transcript"`, `turns`, and `youtube_url`. Provide `excerpt_start_seconds` when the excerpt starts after the beginning of the original video. If speaker labels are anything other than `client` and `therapist`, provide a `role_map` covering every speaker.
@@ -206,7 +226,7 @@ The [transcription job handler](transcription_worker/jobs.py) reports `transcrib
 
 The [transcription consumer](transcription_worker/__main__.py) rejects malformed deliveries and allows three attempts for processing failures. Exhausted Deepgram failures include a reason such as request rejection with the HTTP status code, connection failure, or an invalid response. It acknowledges a delivery after RabbitMQ confirms its replacement or final event. An unconfirmed event at the attempt limit leaves the delivery unacknowledged for redelivery.
 
-Local verification passed 110 tests under `tests/` and the three standalone system tests. A separate fresh startup with the base Compose file and `docker compose up --build -d` confirmed that all six services were running and the API responded on port 8000. An earlier live transcript-only smoke check confirmed that the API returned the expected timestamped YouTube link. These checks used mock Deepgram and OpenAI providers.
+Local verification passed 112 tests under `tests/` and the three standalone system tests. The Compose recovery test verified that a second authenticated user could neither read another user's artifacts nor request a playback link. The owner issued a signed link that played a 0.9-second WAV and remained valid after a stack restart. The test checked that bearer tokens, transcript text, and the playback signature were absent from the API container logs. An earlier fresh startup with the base Compose file confirmed that all six services were running and the API responded on port 8000. The live checks used mock Deepgram and OpenAI providers.
 
 Run the local automated suite from the project root:
 

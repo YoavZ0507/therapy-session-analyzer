@@ -31,7 +31,9 @@ from shared.schemas import (
     MediaJobMessage,
 )
 
-OWNER_HEADER = {"X-Owner-ID": "reviewer-1"}
+OWNER_TOKENS = {"reviewer-1": "test-owner-one", "reviewer-2": "test-owner-two"}
+OWNER_HEADER = {"Authorization": "Bearer test-owner-one"}
+OTHER_OWNER_HEADER = {"Authorization": "Bearer test-owner-two"}
 MEDIA = {
     "title": "Full recording",
     "source_type": "media",
@@ -58,7 +60,9 @@ def setup_api(tmp_path):
     db_path = tmp_path / "jobs.sqlite"
     storage = Mock(spec=S3Storage)
     publish = Mock()
-    app = create_app(db_path, storage_factory=lambda: storage, publish=publish, event_consumer=None)
+    app = create_app(
+        db_path, storage_factory=lambda: storage, publish=publish, event_consumer=None, owner_tokens=OWNER_TOKENS,
+    )
     with TestClient(app) as client:
         yield client, db_path, storage, publish
 
@@ -75,6 +79,40 @@ def read_jobs(db_path):
     with closing(sqlite3.connect(db_path)) as connection:
         connection.row_factory = sqlite3.Row
         return {row["job_id"]: dict(row) for row in connection.execute("SELECT * FROM jobs")}
+
+
+def test_session_endpoints_require_a_valid_bearer_token(setup_api):
+    client, _, storage, publish = setup_api
+    for headers in (
+        {},
+        {"X-Owner-ID": "reviewer-1"},
+        {"Authorization": "Basic test-owner-one"},
+        {"Authorization": "Bearer"},
+        {"Authorization": "Bearer unknown-token"},
+    ):
+        response = client.get("/sessions", headers=headers)
+        assert response.status_code == 401
+        assert response.headers["www-authenticate"] == "Bearer"
+    assert post_sessions(client, [TRANSCRIPT], headers={}).status_code == 401
+    storage.put_json.assert_not_called()
+    publish.assert_not_called()
+
+
+def test_submission_logs_exclude_credentials_and_private_data(setup_api, caplog):
+    client, _, storage, _ = setup_api
+    caplog.set_level("INFO")
+    secret_turn = "Private transcript marker"
+    private_url = "https://storage.example/clip.wav?signature=private-marker"
+    item = {**TRANSCRIPT, "turns": [{**TRANSCRIPT["turns"][0], "text": secret_turn}, TRANSCRIPT["turns"][1]]}
+
+    assert post_sessions(client, [item]).json()[0]["stage"] == "queued_analysis"
+    storage.put_json.side_effect = RuntimeError(f"{OWNER_TOKENS['reviewer-1']} {secret_turn} {private_url}")
+    failed = post_sessions(client, [item]).json()[0]
+
+    assert failed["error"] == "Could not store the session input. Please try again."
+    assert "Failed to store input" in caplog.text
+    for private_value in (OWNER_TOKENS["reviewer-1"], secret_turn, private_url):
+        assert private_value not in caplog.text
 
 
 def test_mixed_batch_routes_valid_items_and_identifies_missing_attachment(tmp_path, monkeypatch):
@@ -105,7 +143,7 @@ def test_mixed_batch_routes_valid_items_and_identifies_missing_attachment(tmp_pa
     missing_clip = {**MEDIA, "title": "Missing clip", "media_kind": "clip", "file_field": "clip"}
     missing_clip.pop("start_seconds")
     missing_clip.pop("duration_seconds")
-    with TestClient(create_app(db_path, event_consumer=None)) as client:
+    with TestClient(create_app(db_path, event_consumer=None, owner_tokens=OWNER_TOKENS)) as client:
         response = post_sessions(
             client, [MEDIA, TRANSCRIPT, missing_clip], ("recording", ("video.mp4", b"sample", "video/mp4"))
         )
@@ -274,8 +312,9 @@ def test_get_session_returns_publish_failure_reason(setup_api):
 
 def test_list_sessions_returns_only_the_owners_jobs(setup_api):
     client, _, _, _ = setup_api
-    other_owner = {"X-Owner-ID": "reviewer-2"}
+    other_owner = OTHER_OWNER_HEADER
     first = post_sessions(client, [TRANSCRIPT, {**TRANSCRIPT, "title": "Second excerpt"}])
+    empty_response = client.get("/sessions", headers=other_owner)
     second = post_sessions(client, [TRANSCRIPT], headers=other_owner)
     assert first.status_code == second.status_code == 202
     first_ids = [item["job_id"] for item in first.json()]
@@ -283,7 +322,6 @@ def test_list_sessions_returns_only_the_owners_jobs(setup_api):
 
     response = client.get("/sessions", headers=OWNER_HEADER)
     other_response = client.get("/sessions", headers=other_owner)
-    empty_response = client.get("/sessions", headers={"X-Owner-ID": "reviewer-3"})
 
     assert response.status_code == other_response.status_code == empty_response.status_code == 200
     assert [item["job_id"] for item in response.json()] == first_ids[::-1]
@@ -298,7 +336,7 @@ def test_get_session_hides_missing_and_other_owners_jobs(setup_api):
     job_id = submission.json()[0]["job_id"]
 
     missing = client.get("/sessions/missing", headers=OWNER_HEADER)
-    other_owner = client.get(f"/sessions/{job_id}", headers={"X-Owner-ID": "reviewer-2"})
+    other_owner = client.get(f"/sessions/{job_id}", headers=OTHER_OWNER_HEADER)
 
     assert missing.status_code == other_owner.status_code == 404
     assert missing.json() == other_owner.json() == {"detail": "Session not found."}
@@ -378,7 +416,7 @@ def test_media_transcript_is_available_to_its_owner_when_worker_reports_ready(se
             data={"transcript_key": transcript_key},
         ),
     )
-    other_owner = client.get(url, headers={"X-Owner-ID": "reviewer-2"})
+    other_owner = client.get(url, headers=OTHER_OWNER_HEADER)
     unknown = client.get("/sessions/unknown/transcript", headers=OWNER_HEADER)
     assert other_owner.status_code == unknown.status_code == 404
     assert other_owner.json() == unknown.json() == {"detail": "Session not found."}
@@ -450,7 +488,7 @@ def test_result_is_available_only_to_the_owner_after_completion(setup_api):
             data={"result_key": result_key},
         ),
     )
-    other_owner = client.get(url, headers={"X-Owner-ID": "reviewer-2"})
+    other_owner = client.get(url, headers=OTHER_OWNER_HEADER)
     unknown = client.get("/sessions/unknown/result", headers=OWNER_HEADER)
     assert other_owner.status_code == unknown.status_code == 404
     assert other_owner.json() == unknown.json() == {"detail": "Session not found."}
@@ -557,7 +595,7 @@ def test_role_confirmation_queues_analysis_once(media_ready_for_roles):
 def test_role_confirmation_rejects_invalid_requests_without_queuing(media_ready_for_roles):
     client, _, storage, publish, job_id, _, _ = media_ready_for_roles
     url = f"/sessions/{job_id}/roles"
-    wrong_owner = client.post(url, json={"role_map": TRANSCRIPT["role_map"]}, headers={"X-Owner-ID": "other"})
+    wrong_owner = client.post(url, json={"role_map": TRANSCRIPT["role_map"]}, headers=OTHER_OWNER_HEADER)
     assert wrong_owner.status_code == 404
     storage.get_json.assert_not_called()
 
@@ -642,7 +680,7 @@ def test_media_submission_through_result_with_simulated_workers(tmp_path, monkey
     s3_client.get_object.side_effect = lambda *, Bucket, Key: {"Body": BytesIO(objects[Key])}
     monkeypatch.setattr(s3.boto3, "client", lambda *_args, **_kwargs: s3_client)
 
-    with TestClient(create_app(tmp_path / "jobs.sqlite")) as client:
+    with TestClient(create_app(tmp_path / "jobs.sqlite", owner_tokens=OWNER_TOKENS)) as client:
         submitted = post_sessions(
             client, [MEDIA], ("recording", ("video.mp4", b"sample", "video/mp4"))
         )
@@ -762,7 +800,7 @@ def test_transcript_submission_through_analysis_worker_to_api_result(tmp_path, m
     s3_client.put_object.side_effect = write_object
     monkeypatch.setattr(s3.boto3, "client", lambda *_args, **_kwargs: s3_client)
 
-    with TestClient(create_app(tmp_path / "jobs.sqlite")) as client:
+    with TestClient(create_app(tmp_path / "jobs.sqlite", owner_tokens=OWNER_TOKENS)) as client:
         submitted = post_sessions(client, [TRANSCRIPT])
         assert submitted.status_code == 202
         queued, = submitted.json()

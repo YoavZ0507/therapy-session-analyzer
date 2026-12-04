@@ -52,8 +52,11 @@ def test_saved_mock_transcript_becomes_available_and_queues_analysis_after_roles
     storage, objects = storage_with_audio
     db_path = tmp_path / "jobs.sqlite"
     app_publish = Mock()
-    app = create_app(db_path, storage_factory=lambda: storage, publish=app_publish, event_consumer=None)
-    headers = {"X-Owner-ID": "reviewer"}
+    app = create_app(
+        db_path, storage_factory=lambda: storage, publish=app_publish,
+        event_consumer=None, owner_tokens={"reviewer": "test-reviewer-token"},
+    )
+    headers = {"Authorization": "Bearer test-reviewer-token"}
     manifest = [{"title": "Clip", "source_type": "media", "media_kind": "clip", "file_field": "clip"}]
     events = []
     transcriber = Mock(spec=MockTranscriber)

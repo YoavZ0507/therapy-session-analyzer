@@ -11,4 +11,4 @@ COPY shared/ ./shared/
 COPY session_api/ ./session_api/
 
 EXPOSE 8000
-CMD ["python", "-m", "uvicorn", "session_api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["python", "-m", "uvicorn", "session_api.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]

@@ -44,5 +44,5 @@ def consume_job_events(db_path: Path, stop: Event) -> None:
                         channel.basic_ack(delivery_tag=method.delivery_tag)
         except (pika.exceptions.AMQPError, OSError, sqlite3.Error) as exc:
             # Closing the consumer connection requeues any unacknowledged delivery.
-            logger.warning("Job event consumer interrupted. Retrying: %s", exc)
+            logger.warning("Job event consumer interrupted. Retrying: %s", type(exc).__name__)
         stop.wait(2)

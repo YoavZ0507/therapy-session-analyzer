@@ -31,7 +31,7 @@ from shared.schemas import (
 )
 from transcription_worker import __main__ as transcription_worker
 
-HEADERS = {"X-Owner-ID": "reviewer"}
+HEADERS = {"Authorization": "Bearer test-reviewer-token"}
 ROLE_MAP = {"Speaker 0": "therapist", "Speaker 1": "client"}
 UPLOADED_CLIP = b"synthetic media"
 SAMPLE_RATE = 16_000
@@ -173,7 +173,10 @@ def test_media_upload_through_all_workers_to_owner_quote_playback(tmp_path, monk
     api_channel.basic_ack.side_effect = ack_event
 
     manifest = [{"title": "System test clip", "source_type": "media", "media_kind": "clip", "file_field": "clip"}]
-    with TestClient(create_app(tmp_path / "jobs.sqlite")) as client:
+    app = create_app(
+        tmp_path / "jobs.sqlite", owner_tokens={"reviewer": "test-reviewer-token", "other": "test-other-token"},
+    )
+    with TestClient(app) as client:
         submission = client.post(
             "/sessions", headers=HEADERS,
             files=[("sessions", (None, json.dumps(manifest))), ("clip", ("clip.mp4", UPLOADED_CLIP, "video/mp4"))],
@@ -225,7 +228,7 @@ def test_media_upload_through_all_workers_to_owner_quote_playback(tmp_path, monk
         assert clip.status_code == 200
         assert clip.headers["content-type"] == "audio/wav"
         assert clip.content == quote_audio
-        assert client.get(playback["url"], headers={"X-Owner-ID": "other"}).status_code == 404
+        assert client.get(playback["url"], headers={"Authorization": "Bearer test-other-token", "X-Owner-ID": "reviewer"}).status_code == 404
 
     assert [queue for queue, _ in published_jobs] == [
         QUEUE_MEDIA_JOBS, QUEUE_TRANSCRIBE_JOBS, QUEUE_ANALYSIS_JOBS, QUEUE_MEDIA_JOBS,

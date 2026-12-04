@@ -10,6 +10,12 @@ services:
   session-api:
     ports: !override
       - "127.0.0.1::8000"
+    environment:
+      SESSION_USER_1_ID: recovery-reviewer
+      SESSION_USER_1_TOKEN: recovery-owner-token
+      SESSION_USER_2_ID: recovery-other
+      SESSION_USER_2_TOKEN: recovery-other-token
+      CLIP_LINK_SIGNING_KEY: recovery-test-signing-key-at-least-32-bytes
 
   transcription-worker:
     environment:

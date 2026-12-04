@@ -1,6 +1,7 @@
 """Verify media queue delivery and API dispatch without external services."""
 
 import json
+from datetime import datetime, timezone
 import subprocess
 from pathlib import Path
 from queue import Empty, Queue
@@ -113,10 +114,10 @@ def test_api_media_submission_reaches_transcription_through_the_media_consumer(t
     s3_client.upload_file.side_effect = upload_file
     monkeypatch.setattr(s3.boto3, "client", lambda *_args, **_kwargs: s3_client)
     monkeypatch.setattr(worker, "FFmpeg", lambda: FFmpeg(run=run_ffmpeg))
-    headers = {"X-Owner-ID": "reviewer"}
+    headers = {"Authorization": "Bearer test-reviewer-token"}
     manifest = [{"title": "Clip", "source_type": "media", "media_kind": "clip", "file_field": "clip"}]
 
-    with TestClient(create_app(tmp_path / "jobs.sqlite")) as client:
+    with TestClient(create_app(tmp_path / "jobs.sqlite", owner_tokens={"reviewer": "test-reviewer-token"})) as client:
         submission = client.post(
             "/sessions", headers=headers,
             files=[("sessions", (None, json.dumps(manifest))), ("clip", ("clip.mp4", b"uploaded clip", "video/mp4"))],
@@ -193,9 +194,14 @@ def test_media_analysis_waits_for_quote_clips_and_serves_them_only_to_the_owner(
     monkeypatch.setattr(analysis_worker, "S3Storage", lambda: storage)
     monkeypatch.setattr(analysis_worker, "create_analysis_model", lambda: model)
 
-    headers = {"X-Owner-ID": "reviewer"}
+    headers = {"Authorization": "Bearer test-reviewer-token"}
     manifest = [{"title": "Clip", "source_type": "media", "media_kind": "clip", "file_field": "clip"}]
-    with TestClient(create_app(db_path, storage_factory=lambda: storage, event_consumer=None)) as client:
+    app = create_app(
+        db_path, storage_factory=lambda: storage, event_consumer=None,
+        owner_tokens={"reviewer": "test-reviewer-token", "other": "test-other-token"},
+        clip_signing_key="local-clip-signing-key-for-tests-only",
+    )
+    with TestClient(app) as client:
         submission = client.post(
             "/sessions", headers=headers,
             files=[("sessions", (None, json.dumps(manifest))), ("clip", ("clip.mp4", b"uploaded clip", "video/mp4"))],
@@ -227,6 +233,7 @@ def test_media_analysis_waits_for_quote_clips_and_serves_them_only_to_the_owner(
         assert client.get(session_url, headers=headers).json()["stage"] == "clipping_quotes"
         assert client.get(f"{session_url}/result", headers=headers).status_code == 409
         assert client.get(f"{session_url}/quotes/quote-1", headers=headers).status_code == 409
+        assert client.post(f"{session_url}/quotes/quote-1/link", headers=headers).status_code == 409
 
         run_worker(worker.main, QUEUE_MEDIA_JOBS, 3)
         result = client.get(f"{session_url}/result", headers=headers)
@@ -237,8 +244,32 @@ def test_media_analysis_waits_for_quote_clips_and_serves_them_only_to_the_owner(
         clip = client.get(playback["url"], headers=headers)
         assert clip.status_code == 200 and clip.headers["content-type"] == "audio/wav"
         assert clip.content == b"quote WAV"
-        assert client.get(playback["url"], headers={"X-Owner-ID": "other"}).status_code == 404
+        assert client.get(playback["url"], headers={"Authorization": "Bearer test-other-token"}).status_code == 404
         assert client.get(f"{session_url}/quotes/unknown", headers=headers).status_code == 404
+
+        link_path = f"{playback['url']}/link"
+        assert client.post(link_path).status_code == 401
+        assert client.post(link_path, headers={"Authorization": "Bearer test-other-token"}).status_code == 404
+        assert client.post(f"{session_url}/quotes/unknown/link", headers=headers).status_code == 404
+        clock = Mock(return_value=1_800_000_000)
+        monkeypatch.setattr("session_api.clip_links.time", clock)
+        issued = client.post(link_path, headers=headers)
+        assert issued.status_code == 200
+        assert issued.headers["cache-control"] == "private, no-store"
+        link = issued.json()
+        assert datetime.fromisoformat(link["expires_at"]) == datetime.fromtimestamp(1_800_000_300, timezone.utc)
+
+        clock.return_value += 299
+        played = client.get(link["url"])
+        assert (played.status_code, played.content, played.headers["content-type"]) == (200, clip.content, "audio/wav")
+        reads = storage.get_bytes.call_count
+        assert client.get(link["url"].replace("quote-1", "different-quote")).status_code == 403
+        assert client.get(link["url"].replace(job_id, "different-job")).status_code == 403
+        assert client.get(link["url"] + "a").status_code == 403
+        assert client.get(f"{playback['url']}/play").status_code == 403
+        clock.return_value += 1
+        assert client.get(link["url"]).status_code == 403
+        assert storage.get_bytes.call_count == reads
 
     assert consumer.basic_ack.call_args_list == [call(delivery_tag=tag) for tag in (1, 2, 3)]
     model.propose.assert_called_once()

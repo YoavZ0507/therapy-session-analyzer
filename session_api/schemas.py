@@ -1,5 +1,6 @@
 """Request and response contracts for the Session API."""
 
+from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, HttpUrl, StringConstraints, TypeAdapter, model_validator
@@ -77,3 +78,8 @@ class SessionStatus(BaseModel):
     stage: JobStage
     status: JobStatus
     error: str | None = None
+
+
+class QuoteClipLink(BaseModel):
+    url: str
+    expires_at: datetime

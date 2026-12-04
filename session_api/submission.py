@@ -89,8 +89,8 @@ def submit_sessions(
                 storage.upload_fileobj(upload.file, media_key)
             else:
                 storage.put_json(transcript_key, [turn.model_dump(mode="json") for turn in submission.turns])
-        except Exception:
-            logger.exception("Failed to store input for job %s", job_id)
+        except Exception as exc:
+            logger.warning("Failed to store input for job %s (%s)", job_id, type(exc).__name__)
             result.error = "Could not store the session input. Please try again."
             continue
 
@@ -106,8 +106,8 @@ def submit_sessions(
         result.job_id = job_id
         try:
             publish(queue, message)
-        except Exception:
-            logger.exception("Publication could not be confirmed for job %s", job_id)
+        except Exception as exc:
+            logger.warning("Publication could not be confirmed for job %s (%s)", job_id, type(exc).__name__)
             result.stage = JobStage.FAILED
             result.status = JobStatus.FAILED
             result.error = "Could not confirm that the job was queued."

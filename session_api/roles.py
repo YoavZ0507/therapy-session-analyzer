@@ -69,7 +69,7 @@ def confirm_roles(
         publish(QUEUE_ANALYSIS_JOBS, message)
     except Exception as exc:
         db.finish_role_dispatch(db_path, job_id, until, confirmed=False)
-        logger.warning("Could not confirm analysis dispatch for job %s", job_id, exc_info=True)
+        logger.warning("Could not confirm analysis dispatch for job %s (%s)", job_id, type(exc).__name__)
         raise HTTPException(503, "Could not confirm that analysis was queued. Retry with the same speaker roles.") from exc
 
     db.finish_role_dispatch(db_path, job_id, until, confirmed=True)

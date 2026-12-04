@@ -3,15 +3,16 @@
 import json
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from threading import Event, Thread
 from typing import Annotated
 
 from botocore.exceptions import BotoCoreError, ClientError
-from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request, Response
+from fastapi import FastAPI, Form, HTTPException, Request, Response
 from pydantic import JsonValue, TypeAdapter
 from starlette.concurrency import run_in_threadpool
 
@@ -20,23 +21,15 @@ from shared.s3 import S3Storage
 from shared.schemas import JobStage, Turn
 
 from . import db
+from .auth import OwnerId, load_owner_token_hashes
+from .clip_links import issue_clip_ticket, load_clip_signing_key, verify_clip_ticket
 from .events_consumer import consume_job_events
 from .roles import confirm_roles
-from .schemas import RoleConfirmation, SessionStatus, SubmissionResult, transcript_adapter
+from .schemas import QuoteClipLink, RoleConfirmation, SessionStatus, SubmissionResult, transcript_adapter
 from .submission import Publisher, submit_sessions
 
 logger = logging.getLogger(__name__)
 result_adapter = TypeAdapter(dict[str, JsonValue])
-
-
-async def read_owner_id(value: Annotated[str, Header(alias="X-Owner-ID", min_length=1)]) -> str:
-    owner_id = value.strip()
-    if not owner_id:
-        raise HTTPException(422, "X-Owner-ID must not be blank.")
-    return owner_id
-
-
-OwnerId = Annotated[str, Depends(read_owner_id)]
 
 
 def create_app(
@@ -45,11 +38,15 @@ def create_app(
     storage_factory: Callable[[], S3Storage] = S3Storage,
     publish: Publisher = partial(publish_message, confirm_delivery=True),
     event_consumer: Callable[[Path, Event], None] | None = consume_job_events,
+    owner_tokens: Mapping[str, str] | None = None,
+    clip_signing_key: str | None = None,
 ) -> FastAPI:
     db_path = db_path or Path(os.getenv("SESSION_DB_PATH", "sessions.sqlite"))
 
     @asynccontextmanager
-    async def lifespan(_app: FastAPI):
+    async def lifespan(app: FastAPI):
+        app.state.owner_token_hashes = load_owner_token_hashes(owner_tokens)
+        app.state.clip_signing_key = load_clip_signing_key(clip_signing_key)
         await run_in_threadpool(db.initialize, db_path)
         if event_consumer is None:
             yield
@@ -131,12 +128,7 @@ def create_app(
             logger.warning("Could not read analysis result for job %s (%s)", job_id, type(exc).__name__)
             raise HTTPException(502, "Could not retrieve the stored analysis result.") from exc
 
-    @app.get(
-        "/sessions/{job_id}/quotes/{quote_id}",
-        response_class=Response,
-        responses={200: {"content": {"audio/wav": {}}}},
-    )
-    def get_quote_clip(job_id: str, quote_id: str, owner_id: OwnerId) -> Response:
+    def quote_clip_key(job_id: str, quote_id: str, owner_id: str) -> str:
         reference = db.get_artifact_references(db_path, owner_id, job_id)
         if reference is None:
             raise HTTPException(404, "Session not found.")
@@ -146,12 +138,53 @@ def create_app(
         clip_key = clips.get(quote_id)
         if clip_key is None:
             raise HTTPException(404, "Quote clip not found.")
+        return clip_key
+
+    def read_quote_clip(job_id: str, quote_id: str, owner_id: str) -> Response:
+        clip_key = quote_clip_key(job_id, quote_id, owner_id)
         try:
             audio = storage_factory().get_bytes(clip_key)
         except (BotoCoreError, ClientError, OSError) as exc:
             logger.warning("Could not read quote clip for job %s (%s)", job_id, type(exc).__name__)
             raise HTTPException(502, "Could not retrieve the stored quote clip.") from exc
-        return Response(content=audio, media_type="audio/wav", headers={"Cache-Control": "private, no-store"})
+        return Response(content=audio, media_type="audio/wav", headers={
+            "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer",
+        })
+
+    @app.get(
+        "/sessions/{job_id}/quotes/{quote_id}",
+        response_class=Response,
+        responses={200: {"content": {"audio/wav": {}}}},
+    )
+    def get_quote_clip(job_id: str, quote_id: str, owner_id: OwnerId) -> Response:
+        return read_quote_clip(job_id, quote_id, owner_id)
+
+    @app.post("/sessions/{job_id}/quotes/{quote_id}/link")
+    def create_quote_link(
+        job_id: str, quote_id: str, owner_id: OwnerId, request: Request, response: Response,
+    ) -> QuoteClipLink:
+        quote_clip_key(job_id, quote_id, owner_id)
+        key = app.state.clip_signing_key
+        if key is None:
+            raise HTTPException(503, "Quote links are not configured.")
+        ticket, expires = issue_clip_ticket(key, job_id, quote_id, owner_id)
+        url = request.url_for("play_quote_clip", job_id=job_id, quote_id=quote_id).include_query_params(ticket=ticket)
+        response.headers["Cache-Control"] = "private, no-store"
+        return QuoteClipLink(url=str(url), expires_at=datetime.fromtimestamp(expires, timezone.utc))
+
+    @app.get(
+        "/sessions/{job_id}/quotes/{quote_id}/play",
+        response_class=Response,
+        responses={200: {"content": {"audio/wav": {}}}},
+    )
+    def play_quote_clip(job_id: str, quote_id: str, ticket: str = "") -> Response:
+        key = app.state.clip_signing_key
+        if key is None:
+            raise HTTPException(503, "Quote links are not configured.")
+        owner_id = verify_clip_ticket(key, job_id, quote_id, ticket)
+        if owner_id is None:
+            raise HTTPException(403, "Invalid or expired quote link.")
+        return read_quote_clip(job_id, quote_id, owner_id)
 
     @app.post("/sessions/{job_id}/roles", status_code=202, response_model_exclude_none=True)
     def confirm_session_roles(job_id: str, owner_id: OwnerId, confirmation: RoleConfirmation) -> SessionStatus:

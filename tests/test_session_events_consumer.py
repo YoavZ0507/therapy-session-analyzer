@@ -45,12 +45,12 @@ def test_lifespan_consumes_events_and_acknowledges_after_database_commit(tmp_pat
     channel.consume.side_effect = consume
     channel.basic_ack.side_effect = acknowledge
     monkeypatch.setattr(events_consumer.pika, "BlockingConnection", lambda _parameters: broker)
-    with TestClient(create_app(db_path)) as client:
+    with TestClient(create_app(db_path, owner_tokens={"owner": "test-owner-token"})) as client:
         deliveries.put((1, b"invalid json"))
         event = JobEventMessage(job_id="job-1", stage=JobStage.PROCESSING_MEDIA, status=JobStatus.RUNNING)
         deliveries.put((2, event.model_dump_json().encode()))
         assert acknowledged.get(timeout=2) == (2, JobStage.PROCESSING_MEDIA)
-        response = client.get("/sessions/job-1", headers={"X-Owner-ID": "owner"})
+        response = client.get("/sessions/job-1", headers={"Authorization": "Bearer test-owner-token"})
         assert response.json()["status"] == "running"
 
     channel.consume.assert_called_once_with(QUEUE_JOB_EVENTS, auto_ack=False, inactivity_timeout=0.5)
