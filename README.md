@@ -4,7 +4,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 
 ## Project status
 
-**Milestone 2 is in progress.** A separate system test verifies all four Python services from media upload through quote playback using mocked dependencies. The next task is to **run the four services together in Docker Compose**.
+**Milestone 2 is in progress.** A separate system test verifies all four Python services from media upload through quote playback using mocked dependencies. Each Python service has its own Dockerfile. The next task is to **add the four image builds to Docker Compose and verify the running stack**.
 
 | Step | Scope | Status |
 |---|---|---|
@@ -13,7 +13,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 | 2 | Build the Session API and SQLite persistence. | Complete. An automated test covers media submission, transcript retrieval, speaker-role confirmation, analysis dispatch, and result retrieval under the same job ID. |
 | 3 | Build the Analysis Worker with a mock LLM and verify citations against client turns. | Complete with mocks. The transcript submission-to-result test runs both consumers and checks the stored result, final job status, verified quote, and playback link. |
 | 4 | Build the FFmpeg Media Worker and verify clipping and playback with synthetic media. | Complete. Preparation, quote dispatch, and API playback are tested with mocks. Real FFmpeg checks verified the full-video excerpt and extracted audio, plus an exact WAV quote cut. |
-| 5 | Build the Transcription Worker with mock Deepgram and run all four Python services together in Compose. | In progress. The Transcription Worker and the standalone media-to-playback system test are complete. Compose integration remains. |
+| 5 | Build the Transcription Worker with mock Deepgram and run all four Python services together in Compose. | In progress. The Transcription Worker, standalone system test, and four Dockerfiles are in place. Compose integration remains. |
 | 6 | Connect real Deepgram and LLM providers and demonstrate both input paths in Requestly. | Planned |
 
 ## Current capabilities
@@ -50,6 +50,19 @@ The automated API suite and standalone media-to-playback system test use real SQ
 | RabbitMQ | Carries JSON messages with job IDs, object keys, and processing parameters. Queues are durable and job messages are persistent. |
 | SeaweedFS (S3) | Stores media, extracted audio, transcripts, quote clips, and analysis results. |
 | Workers | Read their input objects directly from S3 using the keys in job messages and report progress through `job.events`. |
+
+### Service images
+
+Each image uses the repository root as its build context so it can copy the shared modules and the common runtime requirements. The build context excludes the local `.env` and virtual environment.
+
+| Service | Dockerfile | Container command |
+|---|---|---|
+| Session API | [session_api/Dockerfile](session_api/Dockerfile) | `python -m uvicorn session_api.main:app --host 0.0.0.0 --port 8000` |
+| Media Worker | [media_worker/Dockerfile](media_worker/Dockerfile) | `python -m media_worker`. The image also installs FFmpeg. |
+| Transcription Worker | [transcription_worker/Dockerfile](transcription_worker/Dockerfile) | `python -m transcription_worker` |
+| Analysis Worker | [analysis_worker/Dockerfile](analysis_worker/Dockerfile) | `python -m analysis_worker` |
+
+Compose currently defines RabbitMQ and SeaweedFS. The next change will add the four builds, internal service addresses, and the Session API's SQLite volume.
 
 ### Service communication flow
 
@@ -170,7 +183,7 @@ The [transcription job handler](transcription_worker/jobs.py) reports `transcrib
 
 The [transcription consumer](transcription_worker/__main__.py) runs with `USE_MOCK_DEEPGRAM=true`. It rejects malformed deliveries and allows three attempts for processing failures. It acknowledges a delivery after RabbitMQ confirms its replacement or final event. An unconfirmed event at the attempt limit leaves the delivery unacknowledged for redelivery.
 
-Latest verification: 104 local tests and one separate system test passed. The system test verifies submission, role confirmation, analysis, and owner-scoped WAV retrieval with the same job ID. Manual Docker checks with FFmpeg 7.1.5 on ARM64 verified a WAV quote cut sample for sample and confirmed that cutting seconds 2–4 of a synthetic video produced the green segment with its 660 Hz audio. Live service checks are pending.
+Latest verification: 104 local tests and one separate system test passed. All four service images built successfully on Docker Desktop for ARM64. The smoke checks loaded the Session API and worker entry points inside their images and ran FFmpeg inside the Media Worker image. Earlier FFmpeg checks verified quote and video cut accuracy with synthetic media. The live multi-container flow remains to be verified.
 
 Run the local automated suite from the project root:
 
