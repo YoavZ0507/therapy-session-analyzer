@@ -26,7 +26,7 @@ from shared.schemas import (
 )
 from transcription_worker import __main__ as worker
 from transcription_worker.jobs import process_transcription_job
-from transcription_worker.transcriber import MockTranscriber
+from transcription_worker.transcriber import MockTranscriber, TranscriptionProviderError
 
 JOB = TranscribeJobMessage(job_id="job-1", audio_key="audio/job-1.wav")
 TRANSCRIPT_KEY = "transcripts/job-1.json"
@@ -265,3 +265,23 @@ def test_unconfirmed_ready_event_at_attempt_limit_leaves_delivery_unacknowledged
     assert publisher.basic_publish.call_count == 2
     transcriber.transcribe.assert_called_once()
     consumer.basic_ack.assert_not_called()
+
+
+def test_consumer_reports_provider_failure_at_attempt_limit(transcription_broker):
+    consumer, publisher, transcriber, _, objects = transcription_broker
+    transcriber.transcribe.side_effect = TranscriptionProviderError("Deepgram rejected the request (HTTP 401).")
+    consumer.start_consuming.side_effect = lambda: deliver(
+        consumer, 1, JOB.model_dump_json().encode(), {"x-retries": 2},
+    )
+
+    worker.main()
+
+    assert TRANSCRIPT_KEY not in objects
+    terminal = publisher.basic_publish.call_args.kwargs
+    assert terminal["routing_key"] == QUEUE_JOB_EVENTS and terminal["mandatory"]
+    event = JobEventMessage.model_validate_json(terminal["body"])
+    assert (event.job_id, event.stage, event.status, event.error) == (
+        JOB.job_id, JobStage.TRANSCRIBING, JobStatus.FAILED,
+        "Deepgram rejected the request (HTTP 401). Transcription failed after 3 attempts.",
+    )
+    consumer.basic_ack.assert_called_once_with(delivery_tag=1)

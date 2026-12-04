@@ -4,17 +4,19 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 
 ## Project status
 
-**Milestone 2 is in progress.** A separate system test verifies all four Python services from media upload through quote playback using mocked dependencies. Each Python service has its own Dockerfile. The next task is to **add the four image builds to Docker Compose and verify the running stack**.
+**Milestone 3 recovery is verified in mock provider mode.** A new media job reaches role confirmation while the Analysis Worker is stopped, finishes under the same ID when it resumes, and retains its transcript, result, and quote clip after a full Compose restart. The next implementation task is **authenticating the two test users and enforcing ownership from their credentials**. Live Deepgram and OpenAI verification and the Requestly demo are pending.
 
 | Step | Scope | Status |
 |---|---|---|
 | 0 | Choose three excerpts and record their metadata in [excerpts.json](data/excerpts.json). | Complete |
-| 1 | Set up RabbitMQ, SeaweedFS, and shared message models. | Implemented. Live infrastructure tests are pending. |
+| 1 | Set up RabbitMQ, SeaweedFS, and shared message models. | Complete. Both infrastructure services were exercised by the live Compose workflow. |
 | 2 | Build the Session API and SQLite persistence. | Complete. An automated test covers media submission, transcript retrieval, speaker-role confirmation, analysis dispatch, and result retrieval under the same job ID. |
 | 3 | Build the Analysis Worker with a mock LLM and verify citations against client turns. | Complete with mocks. The transcript submission-to-result test runs both consumers and checks the stored result, final job status, verified quote, and playback link. |
 | 4 | Build the FFmpeg Media Worker and verify clipping and playback with synthetic media. | Complete. Preparation, quote dispatch, and API playback are tested with mocks. Real FFmpeg checks verified the full-video excerpt and extracted audio, plus an exact WAV quote cut. |
-| 5 | Build the Transcription Worker with mock Deepgram and run all four Python services together in Compose. | In progress. The Transcription Worker, standalone system test, and four Dockerfiles are in place. Compose integration remains. |
-| 6 | Connect real Deepgram and LLM providers and demonstrate both input paths in Requestly. | Planned |
+| 5 | Build the Transcription Worker with mock Deepgram and run all four Python services together in Compose. | Complete. All six containers started, both input paths reached a result, and a queued analysis job completed after the Analysis Worker was stopped and started. |
+| 6 | Connect Deepgram and OpenAI and demonstrate both input paths in Requestly. | Both adapters implemented and verified with simulated HTTP responses. Live provider verification and the Requestly demo are pending. |
+| 7 | Verify fresh Compose startup and recovery from worker and stack shutdown. | Verified with synthetic media and mock providers. The test uses the real broker, object store, database, and FFmpeg. |
+| 8 | Authenticate two test users, issue time-limited quote links, and verify logs and traces exclude secrets and private artifacts. | Pending. |
 
 ## Current capabilities
 
@@ -36,8 +38,11 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 - Run `python -m media_worker` to consume media preparation and quote-clipping jobs with confirmed publication and bounded retries.
 - Retrieve a quote WAV through the owner-scoped API once the Media Worker has saved all requested clips.
 - Produce a deterministic two-speaker transcript through the mock transcriber and load it with the same schema used by the Analysis Worker.
+- Send prepared WAV files to Deepgram in real provider mode and map its timestamped, speaker-labeled utterances to the shared transcript schema. The Deepgram and OpenAI adapters are tested together with synthetic input and simulated HTTP responses.
 - Process a transcription job, store its turns, and make them available for role confirmation through an injected event publisher.
 - Run `python -m transcription_worker` to consume `transcribe.jobs` with confirmed event publication and bounded retries.
+- Start all six containers from one script. The API uses a named SQLite volume and exposes port 8000 on the local machine.
+- Continue accepting sessions and processing transcription while the Analysis Worker is stopped. The Compose recovery test checks the pending analysis message, completion under the original job ID, and retrieval of the transcript, result, and clip after `docker compose down` and startup.
 
 The automated API suite and standalone media-to-playback system test use real SQLite and mocked RabbitMQ and SeaweedFS connections. The system test invokes all four services and uses mock transcription, a mock LLM, and a simulated FFmpeg process.
 
@@ -62,7 +67,23 @@ Each image uses the repository root as its build context so it can copy the shar
 | Transcription Worker | [transcription_worker/Dockerfile](transcription_worker/Dockerfile) | `python -m transcription_worker` |
 | Analysis Worker | [analysis_worker/Dockerfile](analysis_worker/Dockerfile) | `python -m analysis_worker` |
 
-Compose currently defines RabbitMQ and SeaweedFS. The next change will add the four builds, internal service addresses, and the Session API's SQLite volume.
+### Run the containerized stack
+
+Start Docker Desktop and run from the project root:
+
+```bash
+docker compose up --build -d
+```
+
+To wait for readiness before the command returns, run the [launcher](scripts/run_system.sh):
+
+```bash
+./scripts/run_system.sh
+```
+
+The launcher runs `docker compose up --build --wait`. Docker fetches missing base and infrastructure images and builds the four Python service images. The services use `rabbitmq:5672` and `http://seaweedfs:8333` inside the Compose network. The Session API uses `/data/sessions.sqlite` on the named `session_api_data` volume. Once startup completes, the API and its documentation are available at `http://127.0.0.1:8000` and `http://127.0.0.1:8000/docs`.
+
+The default startup uses the mock providers. Compose reads local credentials and provider settings from the environment or the Git-ignored `.env`. FFmpeg runs inside the Media Worker container.
 
 ### Service communication flow
 
@@ -129,7 +150,7 @@ Each job keeps its `job_id` throughout processing. The [Pydantic message models]
 | Queue and model | Producer → Consumer | Payload and current behavior |
 |---|---|---|
 | `media.jobs` · `MediaJobMessage` | Session API or Analysis Worker → Media Worker | The API publishes `prepare` with an uploaded file key and any cutting times. The Analysis Worker publishes `clip_quotes` with the prepared audio key in `media_key`, quote IDs and ranges in `quote_clips`, and the saved analysis `result_key`. |
-| `transcribe.jobs` · `TranscribeJobMessage` | Media Worker → Transcription Worker | `job_id` and `audio_key`. The media preparation handler publishes after saving the audio. The transcription consumer validates the message and processes it with the mock transcriber. |
+| `transcribe.jobs` · `TranscribeJobMessage` | Media Worker → Transcription Worker | `job_id` and `audio_key`. The media preparation handler publishes after saving the WAV. The transcription consumer validates the message and uses the configured transcriber. |
 | `analysis.jobs` · `AnalysisJobMessage` | Session API → Analysis Worker | `job_id`, `transcript_key`, `source_type`, and `role_map`, with audio or YouTube metadata as applicable. The API publishes for uploaded transcripts with known roles and for media sessions after role confirmation. The worker validates and consumes these messages. |
 | `job.events` · `JobEventMessage` | Workers → Session API | `job_id`, `stage`, `status`, optional `error`, and `data` for object references. The API consumer and the analysis job handler are tested with simulated deliveries and publication. |
 
@@ -179,11 +200,13 @@ The [provider adapter](analysis_worker/llm.py) defaults to `USE_MOCK_LLM=true`. 
 
 The [transcription interface](transcription_worker/transcriber.py) accepts a local audio path and returns `list[Turn]` using the shared transcript schema. Speaker labels identify distinct voices, and the Session API role confirmation associates those labels with `client` and `therapist`.
 
+The Transcription Worker defaults to `USE_MOCK_DEEPGRAM=true`. Set `USE_MOCK_DEEPGRAM=false` and `DEEPGRAM_API_KEY` in the Git-ignored `.env` to enable Deepgram. The real adapter posts WAV bytes to Deepgram's prerecorded audio endpoint with `TRANSCRIPTION_DEEPGRAM_MODEL` from [project_models.py](project_models.py), diarization, and utterance segmentation. It maps `results.utterances` in response order to `t1`, `t2`, and subsequent IDs. Each turn gets the provider's text, a `Speaker N` label, and start and end times in seconds from the excerpt start. The owner confirms speaker roles through the Session API.
+
 The [transcription job handler](transcription_worker/jobs.py) reports `transcribing`, downloads the prepared audio, and stores a non-empty array of turns with unique IDs at `transcripts/{job_id}.json`. It then reports `waiting_role_confirmation` with `data.transcript_key` and `data.audio_key`. If reporting fails after storage, a later attempt reuses the valid stored transcript and republishes the ready event. An invalid transcript reports `failed`, and storage or publication errors propagate to the caller.
 
-The [transcription consumer](transcription_worker/__main__.py) runs with `USE_MOCK_DEEPGRAM=true`. It rejects malformed deliveries and allows three attempts for processing failures. It acknowledges a delivery after RabbitMQ confirms its replacement or final event. An unconfirmed event at the attempt limit leaves the delivery unacknowledged for redelivery.
+The [transcription consumer](transcription_worker/__main__.py) rejects malformed deliveries and allows three attempts for processing failures. Exhausted Deepgram failures include a reason such as request rejection with the HTTP status code, connection failure, or an invalid response. It acknowledges a delivery after RabbitMQ confirms its replacement or final event. An unconfirmed event at the attempt limit leaves the delivery unacknowledged for redelivery.
 
-Latest verification: 104 local tests and one separate system test passed. All four service images built successfully on Docker Desktop for ARM64. The smoke checks loaded the Session API and worker entry points inside their images and ran FFmpeg inside the Media Worker image. Earlier FFmpeg checks verified quote and video cut accuracy with synthetic media. The live multi-container flow remains to be verified.
+Local verification passed 110 tests under `tests/` and the three standalone system tests. A separate fresh startup with the base Compose file and `docker compose up --build -d` confirmed that all six services were running and the API responded on port 8000. An earlier live transcript-only smoke check confirmed that the API returned the expected timestamped YouTube link. These checks used mock Deepgram and OpenAI providers.
 
 Run the local automated suite from the project root:
 
@@ -191,11 +214,21 @@ Run the local automated suite from the project root:
 python -m pytest -q tests/test_transcriber.py tests/test_transcription_jobs.py tests/test_media_ffmpeg.py tests/test_media_jobs.py tests/test_media_consumer.py tests/test_analysis.py tests/test_analysis_consumer.py tests/test_analysis_jobs.py tests/test_analysis_verifier.py tests/test_session_submission.py tests/test_session_events_consumer.py tests/test_schemas.py
 ```
 
-Run the [standalone system test](system_tests/test_media_to_playback.py) explicitly. The default pytest test path is `tests/`, so normal test runs omit `system_tests/`.
+Run the [media-to-playback test](system_tests/test_media_to_playback.py) and the [provider contract test](system_tests/test_provider_contracts.py) explicitly. The default pytest test path is `tests/`, so normal test runs omit `system_tests/`. The provider contract test uses a synthetic WAV and simulated responses to verify Deepgram turn mapping, the OpenAI strict schema and format retry, and the rejection of unsupported or therapist-only citations. It runs without containers or API keys.
 
 ```bash
-python -m pytest -q system_tests/test_media_to_playback.py
+python -m pytest -q system_tests/test_media_to_playback.py system_tests/test_provider_contracts.py
 ```
+
+### Compose recovery test
+
+Run the [recovery test](system_tests/test_compose_recovery.py) with Docker running:
+
+```bash
+RUN_COMPOSE_RECOVERY=1 python -m pytest -q system_tests/test_compose_recovery.py
+```
+
+The test starts the stack with `up --build -d` under a unique Compose project name. The [test override](system_tests/compose.recovery.yaml) enables the mock providers, leaves the infrastructure ports internal, and assigns the Session API an available localhost port. Each run uses fresh named volumes. It verifies a pending RabbitMQ message while the Analysis Worker is stopped, then completes the same media job and checks that the transcript, result, and 0.9-second WAV survive a normal `down` and startup. After the assertions, cleanup removes the temporary project's containers, volumes, and locally built service images.
 
 [API routes](session_api/main.py) · [SQLite persistence](session_api/db.py) · [Event consumer](session_api/events_consumer.py) · [FFmpeg interface](media_worker/ffmpeg.py) · [Submission tests](tests/test_session_submission.py)
 

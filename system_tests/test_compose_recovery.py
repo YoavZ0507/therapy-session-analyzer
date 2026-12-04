@@ -1,0 +1,151 @@
+"""Exercise restart recovery with an isolated Docker Compose project."""
+
+import json
+import os
+import subprocess
+import time
+import wave
+from io import BytesIO
+from pathlib import Path
+from uuid import uuid4
+
+import httpx
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+HEADERS = {"X-Owner-ID": "recovery-reviewer"}
+ROLE_MAP = {"Speaker 0": "therapist", "Speaker 1": "client"}
+WAIT_SECONDS = 120
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("RUN_COMPOSE_RECOVERY") != "1",
+    reason="Set RUN_COMPOSE_RECOVERY=1 to run the isolated Docker Compose recovery test.",
+)
+
+
+@pytest.fixture
+def compose(tmp_path):
+    env_file = tmp_path / "compose.env"
+    env_file.touch()
+    command = [
+        "docker", "compose", "--project-name", f"therapy-recovery-{uuid4().hex[:10]}",
+        "--env-file", str(env_file), "-f", "compose.yaml", "-f", "system_tests/compose.recovery.yaml",
+    ]
+    env = {
+        **os.environ,
+        "RABBITMQ_USER": "guest",
+        "RABBITMQ_PASS": "guest",
+        "S3_ACCESS_KEY": "admin",
+        "S3_SECRET_KEY": "secret",
+        "S3_BUCKET": "therapy-recovery",
+    }
+
+    def run(*args, timeout=120):
+        result = subprocess.run(
+            [*command, *args], cwd=ROOT, env=env, capture_output=True, timeout=timeout,
+        )
+        if result.returncode != 0:
+            pytest.fail(f"docker compose {' '.join(args)} failed:\n{result.stderr.decode(errors='replace')}")
+        return result.stdout
+
+    try:
+        yield run
+    finally:
+        run("down", "--volumes", "--rmi", "local")
+
+
+def synthetic_video(compose):
+    return compose(
+        "exec", "-T", "media-worker",
+        "ffmpeg", "-v", "error",
+        "-f", "lavfi", "-i", "color=s=160x120:d=4:r=10",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=4",
+        "-c:v", "mpeg4", "-c:a", "aac", "-movflags", "frag_keyframe+empty_moov",
+        "-f", "mp4", "pipe:1",
+    )
+
+
+def wait_for_api(compose):
+    address = compose("port", "session-api", "8000").decode().strip()
+    api_url = f"http://{address}"
+    deadline = time.monotonic() + WAIT_SECONDS
+    while time.monotonic() < deadline:
+        try:
+            if httpx.get(f"{api_url}/openapi.json", timeout=3, trust_env=False).status_code == 200:
+                return api_url
+        except httpx.RequestError:
+            pass
+        time.sleep(0.5)
+    pytest.fail(f"Session API did not become ready.\n{compose('ps', '--all').decode()}")
+
+
+def wait_for_stage(client, session_url, expected_stage):
+    deadline = time.monotonic() + WAIT_SECONDS
+    while time.monotonic() < deadline:
+        response = client.get(session_url)
+        response.raise_for_status()
+        job = response.json()
+        if job["stage"] == expected_stage:
+            return job
+        assert job["status"] != "failed", job
+        time.sleep(0.5)
+    pytest.fail(f"Expected {expected_stage} for {session_url}. Last state: {job}")
+
+
+def test_compose_recovers_same_job_after_worker_and_stack_restart(compose):
+    compose("up", "--build", "-d", timeout=600)
+    api_url = wait_for_api(compose)
+    compose("stop", "analysis-worker")
+    video = synthetic_video(compose)
+
+    manifest = [{
+        "title": "Compose recovery test", "source_type": "media", "media_kind": "full",
+        "file_field": "video", "start_seconds": 1, "duration_seconds": 2,
+    }]
+    with httpx.Client(base_url=api_url, headers=HEADERS, timeout=10, trust_env=False) as client:
+        assert client.get("/sessions").raise_for_status().json() == []
+        response = client.post("/sessions", files={
+            "sessions": (None, json.dumps(manifest)),
+            "video": ("synthetic.mp4", video, "video/mp4"),
+        })
+        assert response.status_code == 202, response.text
+        job, = response.json()
+        assert (job["stage"], job["status"]) == ("queued_media", "waiting"), job
+        job_id = job["job_id"]
+        session_url = f"/sessions/{job_id}"
+
+        waiting = wait_for_stage(client, session_url, "waiting_role_confirmation")
+        assert (waiting["job_id"], waiting["status"]) == (job_id, "waiting")
+        transcript = client.get(f"{session_url}/transcript").raise_for_status().json()
+        assert [turn["speaker"] for turn in transcript] == ["Speaker 0", "Speaker 1"]
+
+        response = client.post(f"{session_url}/roles", json={"role_map": ROLE_MAP})
+        assert response.status_code == 202, response.text
+        queued = client.get(session_url).raise_for_status().json()
+        assert (queued["job_id"], queued["stage"], queued["status"]) == (job_id, "queued_analysis", "waiting")
+        queues = compose("exec", "-T", "rabbitmq", "rabbitmqctl", "-q", "list_queues", "name", "messages_ready")
+        assert ["analysis.jobs", "1"] in [line.split() for line in queues.decode().splitlines()]
+
+        compose("start", "analysis-worker")
+        completed = wait_for_stage(client, session_url, "completed")
+        assert (completed["job_id"], completed["status"]) == (job_id, "finished")
+        result = client.get(f"{session_url}/result").raise_for_status().json()
+        assert result["job_id"] == job_id
+        finding, = result["findings"]
+        quote, = finding["evidence"]
+        assert quote["turn_id"] == transcript[1]["id"]
+        assert quote["text"] == transcript[1]["text"]
+        playback = quote["playback"]
+        assert playback["type"] == "audio_clip"
+        clip = client.get(playback["url"]).raise_for_status()
+        assert clip.headers["content-type"] == "audio/wav"
+        with wave.open(BytesIO(clip.content)) as audio:
+            assert audio.getnframes() / audio.getframerate() == pytest.approx(0.9)
+
+    compose("down")
+    compose("up", "--build", "-d", timeout=600)
+    with httpx.Client(base_url=wait_for_api(compose), headers=HEADERS, timeout=10, trust_env=False) as client:
+        assert client.get(session_url).raise_for_status().json() == completed
+        assert client.get(f"{session_url}/transcript").raise_for_status().json() == transcript
+        assert client.get(f"{session_url}/result").raise_for_status().json() == result
+        assert client.get(playback["url"]).raise_for_status().content == clip.content

@@ -1,0 +1,22 @@
+services:
+  rabbitmq:
+    container_name: !reset null
+    ports: !reset []
+
+  seaweedfs:
+    container_name: !reset null
+    ports: !reset []
+
+  session-api:
+    ports: !override
+      - "127.0.0.1::8000"
+
+  transcription-worker:
+    environment:
+      USE_MOCK_DEEPGRAM: "true"
+      DEEPGRAM_API_KEY: ""
+
+  analysis-worker:
+    environment:
+      USE_MOCK_LLM: "true"
+      LLM_API_KEY: ""

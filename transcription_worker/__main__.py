@@ -13,7 +13,7 @@ from shared.s3 import S3Storage
 from shared.schemas import QUEUE_JOB_EVENTS, QUEUE_TRANSCRIBE_JOBS, JobEventMessage, JobStage, JobStatus, TranscribeJobMessage
 
 from .jobs import process_transcription_job
-from .transcriber import MockTranscriber
+from .transcriber import DeepgramTranscriber, MockTranscriber, Transcriber, TranscriptionProviderError
 
 PROJECT_ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 MAX_ATTEMPTS = 3
@@ -36,22 +36,38 @@ def _report_exhausted(job: TranscribeJobMessage | None, _body: bytes, error: Exc
     if isinstance(error, TranscriptionPublicationError):
         raise error
 
-    component = "Transcription storage" if isinstance(error, (BotoCoreError, ClientError)) else "Transcription"
+    if isinstance(error, TranscriptionProviderError):
+        reason = f"{error} Transcription failed after {MAX_ATTEMPTS} attempts."
+    else:
+        component = "Transcription storage" if isinstance(error, (BotoCoreError, ClientError)) else "Transcription"
+        reason = f"{component} failed after {MAX_ATTEMPTS} attempts."
     _publish_event(
         QUEUE_JOB_EVENTS,
         JobEventMessage(
             job_id=job.job_id, stage=JobStage.TRANSCRIBING, status=JobStatus.FAILED,
-            error=f"{component} failed after {MAX_ATTEMPTS} attempts.",
+            error=reason,
         ),
     )
 
 
+def create_transcriber() -> Transcriber:
+    use_mock = os.getenv("USE_MOCK_DEEPGRAM", "true").strip().lower()
+    if use_mock == "true":
+        return MockTranscriber()
+    if use_mock != "false":
+        raise ValueError("USE_MOCK_DEEPGRAM must be true or false.")
+
+    api_key = os.getenv("DEEPGRAM_API_KEY", "").strip()
+    if not api_key:
+        raise ValueError("Set DEEPGRAM_API_KEY in .env when USE_MOCK_DEEPGRAM is false.")
+    return DeepgramTranscriber(api_key)
+
+
 def main() -> None:
     load_dotenv(PROJECT_ENV_FILE)
-    if os.getenv("USE_MOCK_DEEPGRAM", "true").strip().lower() != "true":
-        raise ValueError("Set USE_MOCK_DEEPGRAM=true until the Deepgram adapter is available.")
+    transcriber = create_transcriber()
     handler = partial(
-        process_transcription_job, storage=S3Storage(), publish=_publish_event, transcriber=MockTranscriber(),
+        process_transcription_job, storage=S3Storage(), publish=_publish_event, transcriber=transcriber,
     )
     consume_queue(
         QUEUE_TRANSCRIBE_JOBS,

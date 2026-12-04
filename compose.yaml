@@ -1,3 +1,20 @@
+x-python-service: &python-service
+  restart: on-failure
+  depends_on:
+    rabbitmq:
+      condition: service_healthy
+    seaweedfs:
+      condition: service_healthy
+  environment: &python-environment
+    RABBITMQ_HOST: rabbitmq
+    RABBITMQ_PORT: "5672"
+    RABBITMQ_USER: ${RABBITMQ_USER:-guest}
+    RABBITMQ_PASS: ${RABBITMQ_PASS:-guest}
+    S3_ENDPOINT_URL: http://seaweedfs:8333
+    S3_ACCESS_KEY: ${S3_ACCESS_KEY:-admin}
+    S3_SECRET_KEY: ${S3_SECRET_KEY:-secret}
+    S3_BUCKET: ${S3_BUCKET:-therapy-sessions}
+
 services:
   rabbitmq:
     image: rabbitmq:3-management
@@ -37,6 +54,52 @@ services:
       retries: 5
       start_period: 10s
 
+  session-api:
+    <<: *python-service
+    build:
+      context: .
+      dockerfile: session_api/Dockerfile
+    environment:
+      <<: *python-environment
+      SESSION_DB_PATH: /data/sessions.sqlite
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - session_api_data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/openapi.json', timeout=3).close()"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+      start_period: 5s
+
+  media-worker:
+    <<: *python-service
+    build:
+      context: .
+      dockerfile: media_worker/Dockerfile
+
+  transcription-worker:
+    <<: *python-service
+    build:
+      context: .
+      dockerfile: transcription_worker/Dockerfile
+    environment:
+      <<: *python-environment
+      USE_MOCK_DEEPGRAM: ${USE_MOCK_DEEPGRAM:-true}
+      DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
+
+  analysis-worker:
+    <<: *python-service
+    build:
+      context: .
+      dockerfile: analysis_worker/Dockerfile
+    environment:
+      <<: *python-environment
+      USE_MOCK_LLM: ${USE_MOCK_LLM:-true}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+
 volumes:
   rabbitmq_data:
   seaweedfs_data:
+  session_api_data:
