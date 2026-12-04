@@ -1,0 +1,193 @@
+{
+  "info": {
+    "name": "Therapy Session Explorer — Local mock demo",
+    "description": "Run against the local Compose stack with USE_MOCK_DEEPGRAM=true and USE_MOCK_LLM=true. Set owner_token and other_token in the local Requestly environment. Select a media clip at least two seconds long, then fill job_id, quote_id, and playback_url from the responses.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "base_url",
+      "value": "http://127.0.0.1:8000"
+    },
+    {
+      "key": "owner_token",
+      "value": ""
+    },
+    {
+      "key": "other_token",
+      "value": ""
+    },
+    {
+      "key": "job_id",
+      "value": ""
+    },
+    {
+      "key": "quote_id",
+      "value": "quote-1"
+    },
+    {
+      "key": "playback_url",
+      "value": ""
+    }
+  ],
+  "item": [
+    {
+      "name": "Owner — Submit media clip",
+      "request": {
+        "method": "POST",
+        "url": "{{base_url}}/sessions",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{owner_token}}"
+          }
+        ],
+        "description": "Select a local audio or video clip in recording. Expect 202, then set job_id from the first item.",
+        "body": {
+          "mode": "formdata",
+          "formdata": [
+            {
+              "key": "sessions",
+              "type": "text",
+              "value": "[{\"title\": \"Local mock media demo\", \"source_type\": \"media\", \"media_kind\": \"clip\", \"file_field\": \"recording\"}]"
+            },
+            {
+              "key": "recording",
+              "type": "file",
+              "src": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Owner — Check job status",
+      "request": {
+        "method": "GET",
+        "url": "{{base_url}}/sessions/{{job_id}}",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{owner_token}}"
+          }
+        ],
+        "description": "Poll until waiting_role_confirmation before confirming roles and until completed after confirmation."
+      }
+    },
+    {
+      "name": "Owner — Read transcript",
+      "request": {
+        "method": "GET",
+        "url": "{{base_url}}/sessions/{{job_id}}/transcript",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{owner_token}}"
+          }
+        ],
+        "description": "Expect 200 and two mock speaker turns."
+      }
+    },
+    {
+      "name": "Owner — Confirm speaker roles",
+      "request": {
+        "method": "POST",
+        "url": "{{base_url}}/sessions/{{job_id}}/roles",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{owner_token}}"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "description": "Confirm the roles used by the mock transcript. Expect 202, then poll the status again.",
+        "body": {
+          "mode": "raw",
+          "raw": "{\"role_map\": {\"Speaker 0\": \"therapist\", \"Speaker 1\": \"client\"}}"
+        }
+      }
+    },
+    {
+      "name": "Owner — Read analysis result",
+      "request": {
+        "method": "GET",
+        "url": "{{base_url}}/sessions/{{job_id}}/result",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{owner_token}}"
+          }
+        ],
+        "description": "Expect 200. Choose the client quote and update quote_id if needed."
+      }
+    },
+    {
+      "name": "Owner — Issue playback link",
+      "request": {
+        "method": "POST",
+        "url": "{{base_url}}/sessions/{{job_id}}/quotes/{{quote_id}}/link",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{owner_token}}"
+          }
+        ],
+        "description": "Expect 200. Set playback_url from url and open it within five minutes."
+      }
+    },
+    {
+      "name": "Play signed clip",
+      "request": {
+        "method": "GET",
+        "url": "{{playback_url}}",
+        "header": [],
+        "description": "Expect a 200 audio/wav response."
+      }
+    },
+    {
+      "name": "Other user — Transcript is private",
+      "request": {
+        "method": "GET",
+        "url": "{{base_url}}/sessions/{{job_id}}/transcript",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{other_token}}"
+          }
+        ],
+        "description": "Expect 404."
+      }
+    },
+    {
+      "name": "Other user — Result is private",
+      "request": {
+        "method": "GET",
+        "url": "{{base_url}}/sessions/{{job_id}}/result",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{other_token}}"
+          }
+        ],
+        "description": "Expect 404."
+      }
+    },
+    {
+      "name": "Other user — Link issuance is private",
+      "request": {
+        "method": "POST",
+        "url": "{{base_url}}/sessions/{{job_id}}/quotes/{{quote_id}}/link",
+        "header": [
+          {
+            "key": "Authorization",
+            "value": "Bearer {{other_token}}"
+          }
+        ],
+        "description": "Expect 404."
+      }
+    }
+  ]
+}

@@ -165,5 +165,6 @@ def test_compose_recovers_same_job_after_worker_and_stack_restart(compose):
     signature = httpx.URL(signed_url).params["ticket"].rsplit(".", 1)[1]
     for api_logs in (api_logs_before_restart, api_logs_after_restart):
         assert "Application startup complete" in api_logs
+        assert '"http.route": "/sessions/{job_id}/quotes/{quote_id}/play"' in api_logs
         for private_value in ("recovery-owner-token", "recovery-other-token", quote["text"], signature):
             assert private_value not in api_logs

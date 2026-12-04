@@ -11,6 +11,7 @@ services:
     ports: !override
       - "127.0.0.1::8000"
     environment:
+      SESSION_TRACE_CONSOLE: "true"
       SESSION_USER_1_ID: recovery-reviewer
       SESSION_USER_1_TOKEN: recovery-owner-token
       SESSION_USER_2_ID: recovery-other

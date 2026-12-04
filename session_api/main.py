@@ -13,6 +13,7 @@ from typing import Annotated
 
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import FastAPI, Form, HTTPException, Request, Response
+from opentelemetry.sdk.trace.export import SpanExporter
 from pydantic import JsonValue, TypeAdapter
 from starlette.concurrency import run_in_threadpool
 
@@ -27,6 +28,7 @@ from .events_consumer import consume_job_events
 from .roles import confirm_roles
 from .schemas import QuoteClipLink, RoleConfirmation, SessionStatus, SubmissionResult, transcript_adapter
 from .submission import Publisher, submit_sessions
+from .tracing import RequestTracingMiddleware, create_request_tracer_provider
 
 logger = logging.getLogger(__name__)
 result_adapter = TypeAdapter(dict[str, JsonValue])
@@ -40,6 +42,7 @@ def create_app(
     event_consumer: Callable[[Path, Event], None] | None = consume_job_events,
     owner_tokens: Mapping[str, str] | None = None,
     clip_signing_key: str | None = None,
+    trace_exporter: SpanExporter | None = None,
 ) -> FastAPI:
     db_path = db_path or Path(os.getenv("SESSION_DB_PATH", "sessions.sqlite"))
 
@@ -48,19 +51,24 @@ def create_app(
         app.state.owner_token_hashes = load_owner_token_hashes(owner_tokens)
         app.state.clip_signing_key = load_clip_signing_key(clip_signing_key)
         await run_in_threadpool(db.initialize, db_path)
-        if event_consumer is None:
-            yield
-            return
+        provider = create_request_tracer_provider(trace_exporter)
+        app.state.request_tracer = provider.get_tracer(__name__) if provider is not None else None
         stop = Event()
-        consumer = Thread(target=event_consumer, args=(db_path, stop), name="job-events", daemon=True)
-        consumer.start()
+        consumer = None
         try:
+            if event_consumer is not None:
+                consumer = Thread(target=event_consumer, args=(db_path, stop), name="job-events", daemon=True)
+                consumer.start()
             yield
         finally:
-            stop.set()
-            await run_in_threadpool(consumer.join, 6)
+            if consumer is not None:
+                stop.set()
+                await run_in_threadpool(consumer.join, 6)
+            if provider is not None:
+                provider.shutdown()
 
     app = FastAPI(title="Therapy Session Explorer", lifespan=lifespan)
+    app.add_middleware(RequestTracingMiddleware)
 
     @app.post(
         "/sessions",

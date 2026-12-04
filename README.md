@@ -4,7 +4,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 
 ## Project status
 
-**Milestone 3 recovery is verified in mock provider mode.** The Session API authenticates two test users with bearer tokens and issues time-limited playback links to quote owners. The next task is verifying privacy in traces. Live Deepgram and OpenAI verification and the Requestly demo are pending.
+**Milestone 3 is verified in mock provider mode.** The media flow was demonstrated in Requestly, including playback from a signed link. The local API check confirmed that the original job finished and that a second authenticated user received `404` for the transcript, result, and link issuance. Docker Compose recovery and Session API log and trace privacy are covered by automated tests. Live Deepgram verification for the assignment's media requirement remains pending.
 
 | Step | Scope | Status |
 |---|---|---|
@@ -14,10 +14,10 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 | 3 | Build the Analysis Worker with a mock LLM and verify citations against client turns. | Complete with mocks. The transcript submission-to-result test runs both consumers and checks the stored result, final job status, verified quote, and playback link. |
 | 4 | Build the FFmpeg Media Worker and verify clipping and playback with synthetic media. | Complete. Preparation, quote dispatch, and API playback are tested with mocks. Real FFmpeg checks verified the full-video excerpt and extracted audio, plus an exact WAV quote cut. |
 | 5 | Build the Transcription Worker with mock Deepgram and run all four Python services together in Compose. | Complete. All six containers started, both input paths reached a result, and a queued analysis job completed after the Analysis Worker was stopped and started. |
-| 6 | Connect Deepgram and OpenAI and demonstrate both input paths in Requestly. | Both adapters implemented and verified with simulated HTTP responses. Live provider verification and the Requestly demo are pending. |
+| 6 | Connect Deepgram and OpenAI and demonstrate both input paths in Requestly. | Both adapters implemented and verified with simulated HTTP responses. The media path was demonstrated in Requestly with mocks. The transcript-only Requestly demo and live provider verification are pending. |
 | 7 | Verify fresh Compose startup and recovery from worker and stack shutdown. | Verified with synthetic media and mock providers. The test uses the real broker, object store, database, and FFmpeg. |
 | 8 | Authenticate two test users and enforce session ownership. | Implemented. Local tests cover invalid credentials, attempts to override the owner, cross-user access, and private data in submission errors. |
-| 9 | Issue time-limited quote links and verify privacy in logs and traces. | Signed playback verified locally and in Compose. Trace privacy verification is pending. |
+| 9 | Issue time-limited quote links and verify privacy in logs and traces. | Signed playback and Session API privacy verified locally. The trace check inspects exported OpenTelemetry spans for successful and failed requests. |
 
 ## Current capabilities
 
@@ -39,6 +39,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 - Cut multiple quote clips from one excerpt WAV and return their object keys. The handler validates the time ranges and quote IDs before accessing storage.
 - Run `python -m media_worker` to consume media preparation and quote-clipping jobs with confirmed publication and bounded retries.
 - Retrieve a quote WAV through the owner-scoped API or request a signed link that plays the saved clip for five minutes.
+- Export local Session API request spans with the HTTP method, route template, status code, and timing. Trace export is opt-in.
 - Produce a deterministic two-speaker transcript through the mock transcriber and load it with the same schema used by the Analysis Worker.
 - Send prepared WAV files to Deepgram in real provider mode and map its timestamped, speaker-labeled utterances to the shared transcript schema. The Deepgram and OpenAI adapters are tested together with synthetic input and simulated HTTP responses.
 - Process a transcription job, store its turns, and make them available for role confirmation through an injected event publisher.
@@ -149,6 +150,18 @@ Create two Requestly environments or saved requests with the same API base URL a
 
 The API keeps token digests in memory and stores only owner IDs in SQLite. The container disables Uvicorn access logging. Session error logs record the operation and exception type, with a job ID where available. Local tests check that submission errors containing a token, transcript text, or private URL do not write those values to application logs.
 
+### Run the mock demo in Requestly
+
+Run the local stack with both provider mocks enabled:
+
+```bash
+USE_MOCK_DEEPGRAM=true USE_MOCK_LLM=true docker compose up --build -d
+```
+
+Import the [mock demo collection](data/requestly-mock-demo.postman_collection.json) as a Postman collection in Requestly. Set `owner_token` and `other_token` locally from your configured test users. Attach a pre-cut audio or video file at least two seconds long to the first request. Copy `job_id` from the submission response, then follow the saved requests in order. Use the status request again after role confirmation and wait for `completed`. Fill `quote_id` from the selected evidence's playback path and `playback_url` from the link response. The three requests for the other user should each return `404`.
+
+Mock transcription returns fixed speaker turns. To demonstrate the words as well as the clip timing, use a test recording with “How was work?” in the first 0.8 seconds and “Work was hard.” between 0.9 and 1.8 seconds. The automated Compose test uses a synthetic tone and verifies the clipped WAV duration and matching transcript evidence through the API.
+
 ### Open a quote clip in Requestly
 
 Set `CLIP_LINK_SIGNING_KEY` to a separate random value of at least 32 bytes in the Git-ignored `.env`, then run `docker compose up -d session-api` to apply it. Keep this value stable across restarts so existing links retain their remaining lifetime. The link endpoints return `503` when the key is absent.
@@ -226,7 +239,17 @@ The [transcription job handler](transcription_worker/jobs.py) reports `transcrib
 
 The [transcription consumer](transcription_worker/__main__.py) rejects malformed deliveries and allows three attempts for processing failures. Exhausted Deepgram failures include a reason such as request rejection with the HTTP status code, connection failure, or an invalid response. It acknowledges a delivery after RabbitMQ confirms its replacement or final event. An unconfirmed event at the attempt limit leaves the delivery unacknowledged for redelivery.
 
-Local verification passed 112 tests under `tests/` and the three standalone system tests. The Compose recovery test verified that a second authenticated user could neither read another user's artifacts nor request a playback link. The owner issued a signed link that played a 0.9-second WAV and remained valid after a stack restart. The test checked that bearer tokens, transcript text, and the playback signature were absent from the API container logs. An earlier fresh startup with the base Compose file confirmed that all six services were running and the API responded on port 8000. The live checks used mock Deepgram and OpenAI providers.
+Local verification passed 113 tests under `tests/` and the three standalone system tests. The Compose recovery test verified that a second authenticated user could neither read another user's artifacts nor request a playback link. The owner issued a signed link that played a 0.9-second WAV and remained valid after a stack restart. An earlier fresh startup with the base Compose file confirmed that all six services were running and the API responded on port 8000. The live checks used mock Deepgram and OpenAI providers.
+
+### Session API trace privacy
+
+The [request middleware](session_api/tracing.py) uses the OpenTelemetry SDK and selects only the HTTP method, route template, response code, and span timing. Request and response payloads, headers, raw URLs, query parameters, and exception details are excluded. An unmatched route has a generic span name. The [trace privacy test](tests/test_trace_privacy.py) inspects actual exported spans from transcript submission and reads, signed link issuance and playback, authentication failure, and an unhandled server error.
+
+```bash
+python -m pytest -q tests/test_trace_privacy.py
+```
+
+For local console export, set `SESSION_TRACE_CONSOLE=true` in `.env` and run `docker compose up --build -d session-api`. The isolated recovery test enables console export and checks the API output before and after restart for playback spans and the absence of bearer tokens, transcript text, and the playback signature. This export covers the Session API and writes to its console. Worker tracing and export to an external backend remain separate work.
 
 Run the local automated suite from the project root:
 
