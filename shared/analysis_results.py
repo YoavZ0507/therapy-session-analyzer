@@ -45,6 +45,7 @@ class FollowUpQuestion(BaseModel):
     id: str
     question: str
     evidence: list[VerifiedQuote] = Field(min_length=1)
+    rationale: str | None = None
 
 
 class RejectedItem(BaseModel):
@@ -65,6 +66,7 @@ class AnalysisResult(BaseModel):
     follow_up_questions: list[FollowUpQuestion]
     rejected_items: list[RejectedItem] = Field(default_factory=list)
     topics: list[TopicMoments] = Field(default_factory=list)
+    follow_up_note: str | None = None
 
 
 def normalize_topic(name: str) -> str:

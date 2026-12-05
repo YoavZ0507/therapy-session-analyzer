@@ -99,7 +99,10 @@ def test_media_upload_through_all_workers_to_owner_quote_playback(tmp_path, monk
             {"topic": "work", "feeling": "unclear", "client_turn_ids": ["t2"]},
             {"topic": "work", "feeling": "sadness", "client_turn_ids": ["t2", "t1"]},
         ],
-        "follow_up_questions": [{"question": "What was hard about work?", "client_turn_ids": ["t2"]}],
+        "follow_up_questions": [{
+            "question": "What was hard about work?", "rationale": "The client said work was hard.",
+            "client_turn_ids": ["t2"],
+        }],
     })
     monkeypatch.setattr(analysis_worker, "create_analysis_model", lambda: model)
 
@@ -230,6 +233,7 @@ def test_media_upload_through_all_workers_to_owner_quote_playback(tmp_path, monk
             {"item_type": "finding", "exchange_index": 0, "item_index": 1, "reason": "therapist_turn"},
         ]
         assert result["follow_up_questions"][0]["evidence"] == [quote]
+        assert result["follow_up_questions"][0]["rationale"] == "The client said work was hard."
         assert quote["turn_id"] == client_turn["id"]
         for field in ("speaker", "text", "start_time", "end_time"):
             assert quote[field] == client_turn[field]

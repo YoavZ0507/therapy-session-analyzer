@@ -30,8 +30,14 @@ def test_provider_adapters_share_the_transcript_contract(tmp_path, monkeypatch):
             {"topic": "Work", "feeling": "happiness", "client_turn_ids": ["invented"]},
         ],
         "follow_up_questions": [
-            {"question": "What was hardest at work?", "client_turn_ids": ["t2"]},
-            {"question": "How was work?", "client_turn_ids": ["t1"]},
+            {
+                "question": "What was hardest at work?", "rationale": "The client described work as hard.",
+                "client_turn_ids": ["t2"],
+            },
+            {
+                "question": "How was work?", "rationale": "The exchange was about work.",
+                "client_turn_ids": ["t1"],
+            },
         ],
     }
 

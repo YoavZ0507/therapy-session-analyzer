@@ -8,6 +8,8 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 
 **Milestone 4 is in progress.** The Analysis Worker verifies and groups moments by topic, and the Session API can find them across an authenticated user's completed sessions. The next task is demonstrating the two-session search and playback in Requestly.
 
+**Milestone 5 is in progress.** New session results include up to three evidence-backed questions with a brief rationale. The next implementation task is identifying repeat submissions for the same owner and excerpt so saved transcripts can be reused.
+
 | Step | Scope | Status |
 |---|---|---|
 | 0 | Choose three excerpts and record their metadata in [excerpts.json](data/excerpts.json). | Complete |
@@ -25,6 +27,9 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 | 12 | Group verified moments within a session by topic and order them chronologically. | Implemented. Local tests cover matching labels, ordering by the earliest supporting turn, and media and YouTube playback. |
 | 13 | Find topic examples across an owner's sessions. | Implemented. Local tests cover two matches, titles, playback references, legacy results, and owner isolation. |
 | 14 | Demonstrate topic search and playback across two sessions in Requestly. | Manual verification pending. |
+| 15 | Generate up to three next-session questions with rationales and verified evidence. | Implemented. Local tests cover the session-wide limit, deduplication, invalid citations, insufficient evidence, and playback. |
+| 16 | Reuse saved transcripts and analyses on repeat submission. | Pending. |
+| 17 | Add a session review feature and verify the complete Milestone 5 workflow. | Pending. |
 
 ## Current capabilities
 
@@ -37,6 +42,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 - Retrieve a stored analysis result after a completion event records its object key.
 - Review a session's verified moments grouped by topic, with each moment's feeling, evidence, and playback reference.
 - Search completed sessions by topic and return matching moments with their session titles and playback references.
+- Suggest up to three questions for the next meeting, with short rationales and playable client evidence when available. Report when there is too little evidence to suggest a specific question.
 - Verify every proposed item's references against unique client turns from the session transcript. Return rejection reasons for invalid items alongside verified findings and questions.
 - Send overlapping transcript exchanges to the analysis model. Store separate findings for distinct feelings about the same topic, with evidence taken from the original transcript.
 - Run analysis locally with the mock model and attach timestamped YouTube playback links for transcript submissions.
@@ -230,9 +236,11 @@ Example transcript-ready event:
 
 The [analysis worker](analysis_worker/analysis.py) orders turns by excerpt start time and sends them in exchanges of up to eight turns with two turns of overlap. Each provider request contains `turns` with `turn_id`, `role`, and `text`. The role comes from the confirmed role map or is `unknown` for an unmapped speaker.
 
-Each model finding proposes a `topic`, a `feeling`, and `client_turn_ids`. A follow-up question proposes `question` and `client_turn_ids`. The model can use precise labels such as `frustration`, `mixed` for coexisting feelings, and `unclear` when the client's feeling cannot be inferred. Separate moments on the same topic remain separate findings. The worker deduplicates repeated findings and questions with the same evidence across overlapping exchanges.
+Each model finding proposes a `topic`, a `feeling`, and `client_turn_ids`. A follow-up question proposes `question`, a short `rationale`, and `client_turn_ids`. The model can use precise labels such as `frustration`, `mixed` for coexisting feelings, and `unclear` when the client's feeling cannot be inferred. Separate moments on the same topic remain separate findings. The worker deduplicates repeated findings with the same evidence across overlapping exchanges.
 
-The [shared result models](shared/analysis_results.py) define the stored result with `job_id`, `findings`, `follow_up_questions`, `rejected_items`, and `topics`. A new finding includes an ID, topic, feeling, summary, kind, and verified quotes in `evidence`. The existing `kind` field uses `happiness` and `sadness` for those feelings and `change` for other labels. Follow-up questions include an ID, question text, and verified evidence. Previously stored results may omit `topics`, `rejected_items`, `feeling`, or the evidence speaker.
+The [shared result models](shared/analysis_results.py) define the stored result with `job_id`, `findings`, `follow_up_questions`, `rejected_items`, `topics`, and an optional `follow_up_note`. A new finding includes an ID, topic, feeling, summary, kind, and verified quotes in `evidence`. The existing `kind` field uses `happiness` and `sadness` for those feelings and `change` for other labels. Previously stored results may omit `topics`, `rejected_items`, `feeling`, the evidence speaker, or the question rationale.
+
+New results include at most three follow-up questions for the entire session. Each question has an ID, question text, rationale, and verified evidence. The worker selects the first three eligible questions in exchange and proposal order and treats questions with equivalent case and whitespace as duplicates. A question for a media session requires at least one playable client turn. When no question qualifies, `follow_up_questions` is empty and `follow_up_note` explains that the excerpt provides too little evidence. The proposals support the therapist's preparation and leave clinical decisions to the therapist.
 
 Each `topics` entry has a display `name` and a `moments` array containing the corresponding verified findings. The worker collapses whitespace and uses case-insensitive matching for grouping, with the first matching finding providing the display name. Moments are sorted by their earliest supporting quote's start time, with ties in finding order. The worker builds these groups after assigning playback references, so the moments carry the same evidence and playback references as the flat findings. A job with no verified findings has an empty `topics` array.
 
@@ -258,7 +266,7 @@ The [transcription job handler](transcription_worker/jobs.py) reports `transcrib
 
 The [transcription consumer](transcription_worker/__main__.py) rejects malformed deliveries and allows three attempts for processing failures. Exhausted Deepgram failures include a reason such as request rejection with the HTTP status code, connection failure, or an invalid response. It acknowledges a delivery after RabbitMQ confirms its replacement or final event. An unconfirmed event at the attempt limit leaves the delivery unacknowledged for redelivery.
 
-Local verification passed 116 tests under `tests/` and the three standalone system tests. Tests using prepared proposals verify whole-item rejection and chronological topic grouping with both YouTube links and stored clips. The topic search test covers matching moments across two owned sessions and exclusion of pending sessions and other owners' data. The Compose recovery test verifies the lookup after restart as well as private artifact access and signed playback. The live checks used mock Deepgram and OpenAI providers.
+Local verification passed 119 tests under `tests/` and the three standalone system tests. Prepared proposals verify whole-item rejection, chronological topic grouping, and the follow-up question limit across exchanges. The topic search test covers matching moments across two owned sessions and exclusion of pending sessions and other owners' data. The Compose recovery test verifies the lookup after restart as well as private artifact access and signed playback with a question rationale. The live checks used mock Deepgram and OpenAI providers.
 
 ### Manual topic search demo
 

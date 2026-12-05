@@ -134,6 +134,8 @@ def test_compose_recovers_same_job_after_worker_and_stack_restart(compose):
         assert result["job_id"] == job_id
         finding, = result["findings"]
         quote, = finding["evidence"]
+        question, = result["follow_up_questions"]
+        assert question["rationale"] and question["evidence"] == [quote]
         assert quote["turn_id"] == transcript[1]["id"]
         assert quote["text"] == transcript[1]["text"]
         playback = quote["playback"]

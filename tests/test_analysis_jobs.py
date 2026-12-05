@@ -208,7 +208,10 @@ def test_media_analysis_retries_clip_dispatch_without_reanalyzing_or_finishing(s
             {"topic": "work", "feeling": "unclear", "client_turn_ids": ["t1"]},
             {"topic": "work", "feeling": "sadness", "client_turn_ids": ["t2", "t3"]},
         ],
-        "follow_up_questions": [{"question": "What was difficult?", "client_turn_ids": ["t1"]}],
+        "follow_up_questions": [{
+            "question": "What was difficult?", "rationale": "The client described difficulties at work.",
+            "client_turn_ids": ["t1"],
+        }],
     })
     publish = Mock(side_effect=[None, None, ConnectionError("Media queue unavailable"), None, None])
 
@@ -228,6 +231,7 @@ def test_media_analysis_retries_clip_dispatch_without_reanalyzing_or_finishing(s
     finding, = objects[RESULT_KEY]["findings"]
     assert finding["evidence"][0]["playback"] == playback
     assert objects[RESULT_KEY]["follow_up_questions"][0]["evidence"][0]["playback"] == playback
+    assert objects[RESULT_KEY]["follow_up_questions"][0]["rationale"] == "The client described difficulties at work."
     assert objects[RESULT_KEY]["rejected_items"] == [
         {"item_type": "finding", "exchange_index": 0, "item_index": 1, "reason": "therapist_turn"},
     ]

@@ -21,6 +21,8 @@ from .verifier import InvalidEvidence, index_transcript, verify_quote
 
 EXCHANGE_TURNS = 8
 OVERLAP_TURNS = 2
+MAX_FOLLOW_UP_QUESTIONS = 3
+INSUFFICIENT_FOLLOW_UP_EVIDENCE = "This excerpt provides too little evidence for a specific follow-up question."
 
 
 class InvalidAnalysisFormat(RuntimeError):
@@ -126,14 +128,18 @@ def analyze(job: AnalysisJobMessage, turns: Sequence[Turn], model: AnalysisModel
                     reason=exc.reason,
                 ))
                 continue
-            key = (candidate.question.casefold(), frozenset(quote.turn_id for quote in evidence))
-            if key in seen_questions:
+            if job.source_type == SourceType.MEDIA:
+                evidence = [quote for quote in evidence if quote.end_time > quote.start_time]
+            key = " ".join(candidate.question.split()).casefold()
+            if not evidence or key in seen_questions or len(follow_up_questions) >= MAX_FOLLOW_UP_QUESTIONS:
                 continue
             seen_questions.add(key)
             follow_up_questions.append(FollowUpQuestion(
-                id=f"question-{len(follow_up_questions) + 1}", question=candidate.question, evidence=evidence,
+                id=f"question-{len(follow_up_questions) + 1}", question=candidate.question,
+                rationale=candidate.rationale, evidence=evidence,
             ))
 
     return AnalysisResult(
         job_id=job.job_id, findings=findings, follow_up_questions=follow_up_questions, rejected_items=rejected_items,
+        follow_up_note=None if follow_up_questions else INSUFFICIENT_FOLLOW_UP_EVIDENCE,
     )

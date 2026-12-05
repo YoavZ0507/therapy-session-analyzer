@@ -46,7 +46,7 @@ def test_verifier_rejects_unsupported_quotes(turn_id, turns, roles, reason):
 def test_result_items_require_evidence_but_the_result_can_be_empty():
     previous_result = {"job_id": "job-1", "findings": [], "follow_up_questions": []}
     empty = AnalysisResult.model_validate(previous_result)
-    assert empty.model_dump() == {**previous_result, "rejected_items": [], "topics": []}
+    assert empty.model_dump() == {**previous_result, "rejected_items": [], "topics": [], "follow_up_note": None}
 
     with pytest.raises(ValidationError) as error:
         AnalysisResult.model_validate(

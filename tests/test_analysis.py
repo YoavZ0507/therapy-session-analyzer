@@ -33,6 +33,7 @@ def test_mock_analysis_keeps_client_evidence_and_builds_youtube_playback():
     question, = result.follow_up_questions
     quote, = finding.evidence
     assert question.evidence == [quote]
+    assert question.rationale
     assert (quote.turn_id, quote.text, quote.start_time, quote.end_time) == ("t2", TURNS[1].text, 15, 19)
     assert quote.playback is not None
     assert parse_qs(urlparse(quote.playback.url).query) == {"v": ["7LD8iC4NqXM"], "t": ["135s"]}
@@ -46,8 +47,8 @@ def test_analysis_rejects_whole_items_with_bad_references_and_keeps_valid_items(
             {"topic": "work", "feeling": "mixed", "client_turn_ids": []},
         ],
         "follow_up_questions": [
-            {"question": "What changed?", "client_turn_ids": ["t2", "t1"]},
-            {"question": "What was hardest?", "client_turn_ids": ["t2"]},
+            {"question": "What changed?", "rationale": "The exchange raised a change at work.", "client_turn_ids": ["t2", "t1"]},
+            {"question": "What was hardest?", "rationale": "The client described feeling overwhelmed.", "client_turn_ids": ["t2"]},
         ],
     }
     model = Mock()
@@ -74,10 +75,58 @@ def test_analysis_rejects_whole_items_with_bad_references_and_keeps_valid_items(
     model.propose.assert_called_once()
 
 
+def test_follow_up_questions_are_deduplicated_and_limited_across_exchanges():
+    turns = [
+        Turn(id=f"t{index}", speaker=f"Speaker {index % 2}", text=f"Work example {index}",
+             start_time=index, end_time=index + 1)
+        for index in range(10)
+    ]
+
+    def question(text, turn_id):
+        return {"question": text, "rationale": "Explore the cited experience at work.", "client_turn_ids": [turn_id]}
+
+    model = Mock()
+    model.propose.side_effect = [
+        json.dumps({"findings": [], "follow_up_questions": [
+            question("What was different about training?", "t1"),
+            question("How did closing alone feel?", "t7"),
+            question("Were you sad?", "t6"),
+        ]}),
+        json.dumps({"findings": [], "follow_up_questions": [
+            question("  HOW did closing alone feel?  ", "t9"),
+            question("What helped during the last shift?", "t9"),
+            question("What would you want to change on the next shift?", "t9"),
+        ]}),
+    ]
+
+    result = analyze(JOB, turns, model)
+
+    assert [item.question for item in result.follow_up_questions] == [
+        "What was different about training?", "How did closing alone feel?", "What helped during the last shift?",
+    ]
+    assert all(item.rationale and item.evidence[0].playback for item in result.follow_up_questions)
+    assert result.follow_up_note is None
+    assert [item.reason for item in result.rejected_items] == ["therapist_turn"]
+    assert model.propose.call_count == 2
+
+
+@pytest.mark.parametrize("source_type", ["transcript", "media"])
+def test_insufficient_evidence_produces_an_explanatory_note(source_type):
+    turns = TURNS[:1] if source_type == "transcript" else [
+        TURNS[1].model_copy(update={"end_time": TURNS[1].start_time}),
+    ]
+    job = JOB.model_copy(update={"source_type": source_type})
+    result = analyze(job, turns, MockAnalysisModel())
+
+    assert result.follow_up_questions == []
+    assert result.follow_up_note == "This excerpt provides too little evidence for a specific follow-up question."
+
+
 def test_format_error_gets_one_retry_with_field_feedback():
     corrected = MockAnalysisModel().propose(TURNS, JOB.role_map)
     proposal = json.loads(corrected)
     proposal["findings"][0]["client_turn_ids"] = "not an array"
+    proposal["follow_up_questions"][0]["rationale"] = "  "
     model = Mock()
     model.propose.side_effect = [json.dumps(proposal), corrected]
 
@@ -87,6 +136,7 @@ def test_format_error_gets_one_retry_with_field_feedback():
     assert model.propose.call_count == 2
     feedback = model.propose.call_args.kwargs["format_feedback"]
     assert "findings[0].client_turn_ids" in feedback
+    assert "follow_up_questions[0].rationale" in feedback
     assert "not an array" not in feedback
 
 

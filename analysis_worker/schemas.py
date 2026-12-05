@@ -20,7 +20,7 @@ from shared.analysis_results import (
 class ProposalModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    @field_validator("topic", "feeling", "question", check_fields=False)
+    @field_validator("topic", "feeling", "question", "rationale", check_fields=False)
     @classmethod
     def require_text(cls, value: str) -> str:
         value = value.strip()
@@ -37,6 +37,7 @@ class FindingCandidate(ProposalModel):
 
 class FollowUpQuestionCandidate(ProposalModel):
     question: str
+    rationale: str
     client_turn_ids: list[str]
 
 
