@@ -3,8 +3,8 @@
 import pytest
 from pydantic import ValidationError
 
-from analysis_worker.schemas import AnalysisResult, QuoteCandidate
-from analysis_worker.verifier import verify_quote
+from analysis_worker.verifier import InvalidEvidence, index_transcript, verify_quote
+from shared.analysis_results import AnalysisResult
 from shared.schemas import Turn
 
 TURNS = [
@@ -18,35 +18,35 @@ ROLES = {"Speaker 0": "therapist", "Speaker 1": "client"}
 
 
 def test_verified_quote_uses_timing_from_the_original_turn():
-    candidate = QuoteCandidate(turn_id="t2", text="I felt overwhelmed at work.")
+    quote = verify_quote("t2", index_transcript(TURNS), ROLES)
 
-    quote = verify_quote(candidate, TURNS, ROLES)
-
-    assert quote is not None
     assert quote.model_dump(exclude_none=True) == {
-        "turn_id": "t2", "text": "I felt overwhelmed at work.", "start_time": 15, "end_time": 19,
+        "turn_id": "t2", "text": "This week I felt overwhelmed at work.", "start_time": 15, "end_time": 19,
+        "speaker": "Speaker 1",
     }
 
 
 @pytest.mark.parametrize(
-    ("turn_id", "text", "turns", "roles"),
+    ("turn_id", "turns", "roles", "reason"),
     [
-        ("t2", "I loved my new job.", TURNS, ROLES),
-        ("t1", "How was work?", TURNS, ROLES),
-        ("missing", "I felt overwhelmed at work.", TURNS, ROLES),
-        ("t2", "I felt overwhelmed at work.", TURNS, {"Speaker 0": "therapist"}),
-        ("t2", "I felt overwhelmed at work.", [*TURNS, TURNS[1]], ROLES),
-        ("t2", " ", TURNS, ROLES),
+        ("t1", TURNS, ROLES, "therapist_turn"),
+        ("missing", TURNS, ROLES, "missing_turn"),
+        ("t2", TURNS, {"Speaker 0": "therapist"}, "non_client_turn"),
+        ("t2", [*TURNS, TURNS[1]], ROLES, "ambiguous_turn"),
+        ("t2", [TURNS[1].model_copy(update={"text": " "})], ROLES, "blank_turn"),
     ],
-    ids=["invented-text", "therapist", "missing-turn", "unmapped-speaker", "ambiguous-id", "blank-quote"],
+    ids=["therapist", "missing-turn", "unmapped-speaker", "ambiguous-id", "blank-turn"],
 )
-def test_verifier_rejects_unsupported_quotes(turn_id, text, turns, roles):
-    assert verify_quote(QuoteCandidate(turn_id=turn_id, text=text), turns, roles) is None
+def test_verifier_rejects_unsupported_quotes(turn_id, turns, roles, reason):
+    with pytest.raises(InvalidEvidence) as error:
+        verify_quote(turn_id, index_transcript(turns), roles)
+    assert error.value.reason == reason
 
 
 def test_result_items_require_evidence_but_the_result_can_be_empty():
-    empty = AnalysisResult(job_id="job-1", findings=[], follow_up_questions=[])
-    assert empty.model_dump() == {"job_id": "job-1", "findings": [], "follow_up_questions": []}
+    previous_result = {"job_id": "job-1", "findings": [], "follow_up_questions": []}
+    empty = AnalysisResult.model_validate(previous_result)
+    assert empty.model_dump() == {**previous_result, "rejected_items": [], "topics": []}
 
     with pytest.raises(ValidationError) as error:
         AnalysisResult.model_validate(

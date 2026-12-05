@@ -6,6 +6,8 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 
 **Milestone 3 is verified in mock provider mode.** The media flow was demonstrated in Requestly, including playback from a signed link. The local API check confirmed that the original job finished and that a second authenticated user received `404` for the transcript, result, and link issuance. Docker Compose recovery and Session API log and trace privacy are covered by automated tests. Live Deepgram verification for the assignment's media requirement remains pending.
 
+**Milestone 4 is in progress.** The Analysis Worker verifies and groups moments by topic, and the Session API can find them across an authenticated user's completed sessions. The next task is demonstrating the two-session search and playback in Requestly.
+
 | Step | Scope | Status |
 |---|---|---|
 | 0 | Choose three excerpts and record their metadata in [excerpts.json](data/excerpts.json). | Complete |
@@ -18,6 +20,11 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 | 7 | Verify fresh Compose startup and recovery from worker and stack shutdown. | Verified with synthetic media and mock providers. The test uses the real broker, object store, database, and FFmpeg. |
 | 8 | Authenticate two test users and enforce session ownership. | Implemented. Local tests cover invalid credentials, attempts to override the owner, cross-user access, and private data in submission errors. |
 | 9 | Issue time-limited quote links and verify privacy in logs and traces. | Signed playback and Session API privacy verified locally. The trace check inspects exported OpenTelemetry spans for successful and failed requests. |
+| 10 | Define the exchange and proposal contracts for topic and feeling analysis. | Implemented and verified with the mock model and stubbed OpenAI HTTP. |
+| 11 | Validate each proposed item and report rejection reasons. | Implemented. Local tests verify that an item with any invalid reference is rejected, valid siblings are saved, and rejected items do not dispatch playback clips. |
+| 12 | Group verified moments within a session by topic and order them chronologically. | Implemented. Local tests cover matching labels, ordering by the earliest supporting turn, and media and YouTube playback. |
+| 13 | Find topic examples across an owner's sessions. | Implemented. Local tests cover two matches, titles, playback references, legacy results, and owner isolation. |
+| 14 | Demonstrate topic search and playback across two sessions in Requestly. | Manual verification pending. |
 
 ## Current capabilities
 
@@ -28,8 +35,11 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 - Retrieve an uploaded transcript immediately, or retrieve a media transcript after its ready event has been processed.
 - Confirm speaker roles for a media transcript and queue it for analysis with its transcript and audio references.
 - Retrieve a stored analysis result after a completion event records its object key.
-- Verify proposed citations against client turns during result assembly, with unit tests covering supported and unsupported quotes.
-- Run analysis locally with the mock model, discard unsupported citations, and attach timestamped YouTube playback links for transcript submissions.
+- Review a session's verified moments grouped by topic, with each moment's feeling, evidence, and playback reference.
+- Search completed sessions by topic and return matching moments with their session titles and playback references.
+- Verify every proposed item's references against unique client turns from the session transcript. Return rejection reasons for invalid items alongside verified findings and questions.
+- Send overlapping transcript exchanges to the analysis model. Store separate findings for distinct feelings about the same topic, with evidence taken from the original transcript.
+- Run analysis locally with the mock model and attach timestamped YouTube playback links for transcript submissions.
 - Process one analysis job using the S3 storage interface and an injected event publisher. A retry can reuse an already stored result.
 - Run `python -m analysis_worker` to consume and validate `analysis.jobs` messages. The worker rejects malformed deliveries before processing and acknowledges a valid delivery after its handler returns.
 - Retry a failed analysis attempt with a confirmed replacement delivery, reuse an already stored result, and publish a failure reason if processing attempts are exhausted.
@@ -134,9 +144,10 @@ The API derives the caller's owner ID from `Authorization: Bearer <token>` on al
 |---|---|
 | `POST /sessions` | Accepts `multipart/form-data` with a text field named `sessions` containing a JSON array, including for single submissions. Returns `202` with one outcome per item in input order. |
 | `GET /sessions` | Lists the owner's sessions, newest first. |
+| `GET /sessions/topics/search?topic=work` | Returns the authenticated owner's completed sessions that match the topic. Each match contains `job_id`, `title`, `topic`, and `moments`. |
 | `GET /sessions/{job_id}` | Returns the title, source type, stage, status, and failure reason when present. |
 | `GET /sessions/{job_id}/transcript` | Returns a JSON array of `Turn` objects when the transcript is available. |
-| `GET /sessions/{job_id}/result` | Returns the stored analysis JSON object once the job is completed and a result key is available. The Analysis Worker result contract is described below. |
+| `GET /sessions/{job_id}/result` | Returns the stored analysis JSON once the job is completed. Newly generated results include chronological moments grouped under `topics`. |
 | `GET /sessions/{job_id}/quotes/{quote_id}` | Returns the authenticated owner's stored quote clip as `audio/wav`. |
 | `POST /sessions/{job_id}/quotes/{quote_id}/link` | Checks ownership and clip readiness, then returns `url` and `expires_at` (UTC). The response is private and non-cacheable. |
 | `GET /sessions/{job_id}/quotes/{quote_id}/play?ticket=…` | Verifies the signed link and returns the stored `audio/wav`. A missing, expired, or altered ticket returns `403`. |
@@ -217,17 +228,25 @@ Example transcript-ready event:
 
 ## Analysis result contract
 
-The [analysis models](analysis_worker/schemas.py) define a result with `job_id`, `findings`, and `follow_up_questions`. Findings include an ID, topic, summary, and a kind of `happiness`, `sadness`, or `change`. Follow-up questions include an ID and question text. Each returned item has at least one verified quote in `evidence`.
+The [analysis worker](analysis_worker/analysis.py) orders turns by excerpt start time and sends them in exchanges of up to eight turns with two turns of overlap. Each provider request contains `turns` with `turn_id`, `role`, and `text`. The role comes from the confirmed role map or is `unknown` for an unmapped speaker.
 
-The model proposes a `turn_id` and exact quote text. The [citation verifier](analysis_worker/verifier.py) accepts it only when the ID identifies one turn, the role map assigns the speaker to `client`, and the quote is a nonblank substring of the turn. Verified evidence uses the source turn's start and end times. Transcript submissions with a YouTube source receive playback links during result assembly.
+Each model finding proposes a `topic`, a `feeling`, and `client_turn_ids`. A follow-up question proposes `question` and `client_turn_ids`. The model can use precise labels such as `frustration`, `mixed` for coexisting feelings, and `unclear` when the client's feeling cannot be inferred. Separate moments on the same topic remain separate findings. The worker deduplicates repeated findings and questions with the same evidence across overlapping exchanges.
 
-The [analysis pipeline](analysis_worker/analysis.py) validates every proposal against `AnalysisProposal`, including nested fields. A format error gets one retry with field-level feedback. Unsupported citations are removed separately, and items without evidence are omitted.
+The [shared result models](shared/analysis_results.py) define the stored result with `job_id`, `findings`, `follow_up_questions`, `rejected_items`, and `topics`. A new finding includes an ID, topic, feeling, summary, kind, and verified quotes in `evidence`. The existing `kind` field uses `happiness` and `sadness` for those feelings and `change` for other labels. Follow-up questions include an ID, question text, and verified evidence. Previously stored results may omit `topics`, `rejected_items`, `feeling`, or the evidence speaker.
+
+Each `topics` entry has a display `name` and a `moments` array containing the corresponding verified findings. The worker collapses whitespace and uses case-insensitive matching for grouping, with the first matching finding providing the display name. Moments are sorted by their earliest supporting quote's start time, with ties in finding order. The worker builds these groups after assigning playback references, so the moments carry the same evidence and playback references as the flat findings. A job with no verified findings has an empty `topics` array.
+
+Topic search uses the same case and whitespace normalization with exact normalized-name matching. Results are ordered by session submission, newest first. The API selects completed result references by the authenticated owner before it reads object storage. Older results can be grouped from saved findings. When an older finding lacks a feeling, the search response uses its recorded happiness or sadness, or `unclear` for other kinds. A search without matches returns `200` with `[]`. A missing or blank topic returns `422`. An unreadable or invalid result returns `502`.
+
+The [citation verifier](analysis_worker/verifier.py) matches evidence IDs to unique nonblank client turns in the session's stored transcript. Each cited turn must also be part of the exchange given to the model. Verified evidence copies the original turn's `speaker`, text, and timing. Transcript submissions with a YouTube source receive timestamped playback links during result assembly.
+
+An empty reference list or any invalid reference rejects the entire finding or question. Other valid items from the same response remain in the result. Each rejection reports `item_type` (`finding` or `follow_up_question`), zero-based `exchange_index` and `item_index`, and one `reason` code. The possible reasons are `no_client_evidence`, `missing_turn`, `ambiguous_turn`, `outside_exchange`, `therapist_turn`, `non_client_turn`, and `blank_turn`. Rejections contain only these diagnostics and are returned with the owner-scoped result. A format error gets one retry per exchange with field-level feedback. Evidence rejections leave the job eligible to complete with the valid items.
 
 The [analysis job handler](analysis_worker/jobs.py) publishes `analyzing` with `running` before a new analysis and saves the result to `results/{job_id}.json`. Transcript jobs and media jobs without clips publish `completed` directly. For media jobs with verified, playable quotes, analysis adds `audio_clip` playback URLs, reports `clipping_quotes`, and dispatches clipping. A later attempt can reuse the saved result and resend the same clip request without calling the LLM again. The Media Worker reports completion for that path. An invalid stored transcript, a second model-format error, or missing prepared audio for required clips produces an analysis failure event. Storage and publication failures propagate to the caller for retry.
 
 The [consumer entry point](analysis_worker/__main__.py) allows three processing attempts per job, using the `x-retries` message header. It acknowledges the original delivery after RabbitMQ confirms the replacement message or the terminal event. A processing error on the last attempt produces a failure event. If an event cannot be confirmed after the retry limit, the consumer closes with the original delivery unacknowledged. In particular, a failed completion publication leaves the saved result intact for redelivery.
 
-The [provider adapter](analysis_worker/llm.py) defaults to `USE_MOCK_LLM=true`. To enable OpenAI Chat Completions with strict Structured Outputs locally, set `USE_MOCK_LLM=false` and `LLM_API_KEY` in the Git-ignored `.env`. The tracked [environment example](.env.example) contains blank key values. Deployments can inject the same settings through the process environment. The model for the Analysis Worker is selected by `ANALYSIS_LLM_MODEL` in [project_models.py](project_models.py). Real mode sends turn IDs, labels, text, and the role map to OpenAI. The adapter's request and response handling have been tested with mocked HTTP.
+The [provider adapter](analysis_worker/llm.py) defaults to `USE_MOCK_LLM=true`. To enable OpenAI Chat Completions with strict Structured Outputs locally, set `USE_MOCK_LLM=false` and `LLM_API_KEY` in the Git-ignored `.env`. The tracked [environment example](.env.example) contains blank key values. Deployments can inject the same settings through the process environment. The model for the Analysis Worker is selected by `ANALYSIS_LLM_MODEL` in [project_models.py](project_models.py). The exchange payload and structured responses have been tested with mocked HTTP.
 
 ## Verification and maintenance
 
@@ -239,7 +258,11 @@ The [transcription job handler](transcription_worker/jobs.py) reports `transcrib
 
 The [transcription consumer](transcription_worker/__main__.py) rejects malformed deliveries and allows three attempts for processing failures. Exhausted Deepgram failures include a reason such as request rejection with the HTTP status code, connection failure, or an invalid response. It acknowledges a delivery after RabbitMQ confirms its replacement or final event. An unconfirmed event at the attempt limit leaves the delivery unacknowledged for redelivery.
 
-Local verification passed 113 tests under `tests/` and the three standalone system tests. The Compose recovery test verified that a second authenticated user could neither read another user's artifacts nor request a playback link. The owner issued a signed link that played a 0.9-second WAV and remained valid after a stack restart. An earlier fresh startup with the base Compose file confirmed that all six services were running and the API responded on port 8000. The live checks used mock Deepgram and OpenAI providers.
+Local verification passed 116 tests under `tests/` and the three standalone system tests. Tests using prepared proposals verify whole-item rejection and chronological topic grouping with both YouTube links and stored clips. The topic search test covers matching moments across two owned sessions and exclusion of pending sessions and other owners' data. The Compose recovery test verifies the lookup after restart as well as private artifact access and signed playback. The live checks used mock Deepgram and OpenAI providers.
+
+### Manual topic search demo
+
+Start the stack with `USE_MOCK_DEEPGRAM=true USE_MOCK_LLM=true docker compose up --build -d`. In Requestly, submit two media sessions with different titles as the same owner, confirm the speaker roles for both, and wait for completion. Open one result to see its `topics` and moments. Send an authenticated `GET /sessions/topics/search` with `topic=Mock finding` in the query parameters. Both demo titles should appear with their moments. Open a moment's playback reference and request a signed link as in the media demo. Repeat the search with the second user's token and check that the first user's titles are absent. The second user's own matching sessions can appear.
 
 ### Session API trace privacy
 

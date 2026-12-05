@@ -329,6 +329,63 @@ def test_list_sessions_returns_only_the_owners_jobs(setup_api):
     assert empty_response.json() == []
 
 
+def test_topic_search_returns_only_the_owners_completed_sessions_with_matching_moments(setup_api):
+    client, db_path, storage, _ = setup_api
+    own_sessions = post_sessions(client, [
+        {**TRANSCRIPT, "title": title} for title in ("First work session", "Second work session", "Pending session")
+    ]).json()
+    other_session, = post_sessions(
+        client, [{**TRANSCRIPT, "title": "Other owner's session"}], headers=OTHER_OWNER_HEADER,
+    ).json()
+
+    objects = {}
+    for session, name, feeling in zip(
+        [*own_sessions[:2], other_session], ["Work  stress", "work stress", "Work Stress"],
+        ["happiness", "sadness", "frustration"], strict=True,
+    ):
+        job_id = session["job_id"]
+        finding = {
+            "id": "finding-1", "topic": name, "feeling": feeling, "kind": "change", "summary": "About work.",
+            "evidence": [{
+                "turn_id": "t2", "text": "I felt good.", "speaker": "Speaker 1", "start_time": 2, "end_time": 4,
+                "playback": {"type": "youtube", "url": "https://www.youtube.com/watch?v=7LD8iC4NqXM&t=222s"},
+            }],
+        }
+        result = {"job_id": job_id, "findings": [finding], "follow_up_questions": []}
+        if session != own_sessions[0]:
+            result["topics"] = [{"name": name, "moments": [finding]}]
+        else:
+            finding.pop("feeling")
+            finding["kind"] = "happiness"
+        key = f"results/{job_id}.json"
+        objects[key] = result
+        apply_job_event(db_path, JobEventMessage(
+            job_id=job_id, stage=JobStage.COMPLETED, status=JobStatus.FINISHED, data={"result_key": key},
+        ))
+    storage.get_json.side_effect = objects.__getitem__
+    path = "/sessions/topics/search"
+
+    assert client.get(path, params={"topic": "Work stress"}).status_code == 401
+    assert client.get(path, params={"topic": "  "}, headers=OWNER_HEADER).status_code == 422
+    response = client.get(path, params={"topic": "  WORK    stress "}, headers=OWNER_HEADER)
+    assert response.status_code == 200
+    matches = response.json()
+    assert [(item["job_id"], item["title"], item["topic"]) for item in matches] == [
+        (own_sessions[1]["job_id"], "Second work session", "work stress"),
+        (own_sessions[0]["job_id"], "First work session", "Work stress"),
+    ]
+    assert [item["moments"][0]["feeling"] for item in matches] == ["sadness", "happiness"]
+    assert matches[0]["moments"][0]["evidence"][0]["playback"]["url"].endswith("&t=222s")
+    assert [call.args[0] for call in storage.get_json.call_args_list] == [
+        f"results/{own_sessions[1]['job_id']}.json", f"results/{own_sessions[0]['job_id']}.json",
+    ]
+    other = client.get(path, params={"topic": "work stress"}, headers=OTHER_OWNER_HEADER)
+    assert [item["job_id"] for item in other.json()] == [other_session["job_id"]]
+    assert client.get(path, params={"topic": "work"}, headers=OWNER_HEADER).json() == []
+    objects[f"results/{own_sessions[1]['job_id']}.json"]["job_id"] = other_session["job_id"]
+    assert client.get(path, params={"topic": "work stress"}, headers=OWNER_HEADER).status_code == 502
+
+
 def test_get_session_hides_missing_and_other_owners_jobs(setup_api):
     client, _, _, _ = setup_api
     submission = post_sessions(client, [TRANSCRIPT])

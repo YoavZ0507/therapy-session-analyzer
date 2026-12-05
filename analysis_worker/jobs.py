@@ -7,6 +7,7 @@ from urllib.parse import quote
 from botocore.exceptions import ClientError
 from pydantic import BaseModel, TypeAdapter
 
+from shared.analysis_results import AnalysisResult, AudioClipPlayback, group_topics
 from shared.s3 import S3Storage
 from shared.schemas import (
     QUEUE_JOB_EVENTS,
@@ -23,7 +24,6 @@ from shared.schemas import (
 
 from .analysis import InvalidAnalysisFormat, analyze
 from .llm import AnalysisModel
-from .schemas import AnalysisResult, AudioClipPlayback
 
 logger = logging.getLogger(__name__)
 transcript_adapter = TypeAdapter(list[Turn])
@@ -112,6 +112,7 @@ def process_analysis_job(
         )
         return
 
+    result.topics = group_topics(result.findings)
     payload = result.model_dump(mode="json", exclude_none=True)
     if payload != saved_payload:
         storage.put_json(result_key, payload)

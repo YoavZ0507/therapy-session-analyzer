@@ -162,6 +162,20 @@ def list_jobs(path: Path, owner_id: str) -> list[SessionStatus]:
         return [SessionStatus.model_validate(dict(row)) for row in rows]
 
 
+def list_completed_result_references(path: Path, owner_id: str) -> list[sqlite3.Row]:
+    with closing(sqlite3.connect(path)) as connection:
+        connection.row_factory = sqlite3.Row
+        return connection.execute(
+            """
+            SELECT job_id, title, result_key
+            FROM jobs
+            WHERE owner_id = ? AND stage = ? AND result_key IS NOT NULL
+            ORDER BY rowid DESC
+            """,
+            (owner_id, JobStage.COMPLETED.value),
+        ).fetchall()
+
+
 def get_job(path: Path, owner_id: str, job_id: str) -> SessionStatus | None:
     with closing(sqlite3.connect(path)) as connection:
         connection.row_factory = sqlite3.Row

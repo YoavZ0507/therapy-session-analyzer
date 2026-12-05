@@ -1,22 +1,26 @@
 """Turn validated and verified model proposals into stored-result objects."""
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 
 from pydantic import ValidationError
 
-from shared.schemas import AnalysisJobMessage, SourceType, Turn, build_youtube_quote_url
-
-from .llm import AnalysisModel, create_analysis_model
-from .schemas import (
-    AnalysisProposal,
+from shared.analysis_results import (
     AnalysisResult,
     Finding,
+    FindingKind,
     FollowUpQuestion,
-    QuoteCandidate,
+    RejectedItem,
     VerifiedQuote,
     YouTubePlayback,
 )
-from .verifier import verify_quote
+from shared.schemas import AnalysisJobMessage, SourceType, Turn, build_youtube_quote_url
+
+from .llm import AnalysisModel, create_analysis_model
+from .schemas import AnalysisProposal
+from .verifier import InvalidEvidence, index_transcript, verify_quote
+
+EXCHANGE_TURNS = 8
+OVERLAP_TURNS = 2
 
 
 class InvalidAnalysisFormat(RuntimeError):
@@ -49,39 +53,87 @@ def _get_proposal(job: AnalysisJobMessage, turns: Sequence[Turn], model: Analysi
         raise InvalidAnalysisFormat("The analysis model returned an invalid format after one retry.") from None
 
 
+def _exchanges(turns: Sequence[Turn]) -> Iterator[Sequence[Turn]]:
+    ordered_turns = sorted(turns, key=lambda turn: turn.start_time)
+    for start in range(0, len(ordered_turns), EXCHANGE_TURNS - OVERLAP_TURNS):
+        end = start + EXCHANGE_TURNS
+        yield ordered_turns[start:end]
+        if end >= len(ordered_turns):
+            break
+
+
+def _legacy_kind(feeling: str) -> FindingKind:
+    if feeling == "happiness":
+        return "happiness"
+    if feeling == "sadness":
+        return "sadness"
+    return "change"
+
+
+def _verify_evidence(
+    job: AnalysisJobMessage, turns_by_id: dict[str, list[Turn]], exchange_ids: set[str], turn_ids: list[str],
+) -> list[VerifiedQuote]:
+    if not turn_ids:
+        raise InvalidEvidence("no_client_evidence")
+    evidence = [verify_quote(turn_id, turns_by_id, job.role_map) for turn_id in dict.fromkeys(turn_ids)]
+    if any(quote.turn_id not in exchange_ids for quote in evidence):
+        raise InvalidEvidence("outside_exchange")
+    if job.source_type == SourceType.TRANSCRIPT and job.youtube_url:
+        for quote in evidence:
+            quote.playback = YouTubePlayback(
+                url=build_youtube_quote_url(job.youtube_url, job.excerpt_start_seconds, quote.start_time)
+            )
+    return evidence
+
+
 def analyze(job: AnalysisJobMessage, turns: Sequence[Turn], model: AnalysisModel | None = None) -> AnalysisResult:
     if model is None:
         model = create_analysis_model()
-    proposal = _get_proposal(job, turns, model)
-
-    def verify_evidence(candidates: list[QuoteCandidate]) -> list[VerifiedQuote]:
-        evidence = []
-        for candidate in candidates:
-            quote = verify_quote(candidate, turns, job.role_map)
-            if quote is None:
-                continue
-            if job.source_type == SourceType.TRANSCRIPT and job.youtube_url:
-                quote.playback = YouTubePlayback(
-                    url=build_youtube_quote_url(job.youtube_url, job.excerpt_start_seconds, quote.start_time)
-                )
-            evidence.append(quote)
-        return evidence
-
+    turns_by_id = index_transcript(turns)
     findings = []
-    for candidate in proposal.findings:
-        evidence = verify_evidence(candidate.evidence)
-        if evidence:
-            findings.append(Finding(
-                id=candidate.id, kind=candidate.kind, topic=candidate.topic,
-                summary=candidate.summary, evidence=evidence,
-            ))
-
     follow_up_questions = []
-    for candidate in proposal.follow_up_questions:
-        evidence = verify_evidence(candidate.evidence)
-        if evidence:
-            follow_up_questions.append(FollowUpQuestion(
-                id=candidate.id, question=candidate.question, evidence=evidence
+    rejected_items = []
+    seen_findings = set()
+    seen_questions = set()
+    for exchange_index, exchange in enumerate(_exchanges(turns)):
+        proposal = _get_proposal(job, exchange, model)
+        exchange_ids = {turn.id for turn in exchange}
+        for item_index, candidate in enumerate(proposal.findings):
+            try:
+                evidence = _verify_evidence(job, turns_by_id, exchange_ids, candidate.client_turn_ids)
+            except InvalidEvidence as exc:
+                rejected_items.append(RejectedItem(
+                    item_type="finding", exchange_index=exchange_index, item_index=item_index, reason=exc.reason,
+                ))
+                continue
+            feeling = candidate.feeling.casefold()
+            key = (candidate.topic.casefold(), feeling, frozenset(quote.turn_id for quote in evidence))
+            if key in seen_findings:
+                continue
+            seen_findings.add(key)
+            findings.append(Finding(
+                id=f"finding-{len(findings) + 1}", kind=_legacy_kind(feeling), topic=candidate.topic,
+                summary=f"The reported feeling about {candidate.topic} is {feeling}.",
+                evidence=evidence, feeling=feeling,
             ))
 
-    return AnalysisResult(job_id=job.job_id, findings=findings, follow_up_questions=follow_up_questions)
+        for item_index, candidate in enumerate(proposal.follow_up_questions):
+            try:
+                evidence = _verify_evidence(job, turns_by_id, exchange_ids, candidate.client_turn_ids)
+            except InvalidEvidence as exc:
+                rejected_items.append(RejectedItem(
+                    item_type="follow_up_question", exchange_index=exchange_index, item_index=item_index,
+                    reason=exc.reason,
+                ))
+                continue
+            key = (candidate.question.casefold(), frozenset(quote.turn_id for quote in evidence))
+            if key in seen_questions:
+                continue
+            seen_questions.add(key)
+            follow_up_questions.append(FollowUpQuestion(
+                id=f"question-{len(follow_up_questions) + 1}", question=candidate.question, evidence=evidence,
+            ))
+
+    return AnalysisResult(
+        job_id=job.job_id, findings=findings, follow_up_questions=follow_up_questions, rejected_items=rejected_items,
+    )

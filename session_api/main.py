@@ -12,11 +12,12 @@ from threading import Event, Thread
 from typing import Annotated
 
 from botocore.exceptions import BotoCoreError, ClientError
-from fastapi import FastAPI, Form, HTTPException, Request, Response
+from fastapi import FastAPI, Form, HTTPException, Query, Request, Response
 from opentelemetry.sdk.trace.export import SpanExporter
 from pydantic import JsonValue, TypeAdapter
 from starlette.concurrency import run_in_threadpool
 
+from shared.analysis_results import AnalysisResult, group_topics, normalize_topic
 from shared.mq import publish_message
 from shared.s3 import S3Storage
 from shared.schemas import JobStage, Turn
@@ -26,7 +27,7 @@ from .auth import OwnerId, load_owner_token_hashes
 from .clip_links import issue_clip_ticket, load_clip_signing_key, verify_clip_ticket
 from .events_consumer import consume_job_events
 from .roles import confirm_roles
-from .schemas import QuoteClipLink, RoleConfirmation, SessionStatus, SubmissionResult, transcript_adapter
+from .schemas import QuoteClipLink, RoleConfirmation, SessionStatus, SubmissionResult, TopicSearchMatch, transcript_adapter
 from .submission import Publisher, submit_sessions
 from .tracing import RequestTracingMiddleware, create_request_tracer_provider
 
@@ -96,6 +97,42 @@ def create_app(
     @app.get("/sessions", response_model_exclude_none=True)
     def list_sessions(owner_id: OwnerId) -> list[SessionStatus]:
         return db.list_jobs(db_path, owner_id)
+
+    @app.get("/sessions/topics/search", response_model_exclude_none=True)
+    def search_session_topics(topic: Annotated[str, Query(min_length=1)], owner_id: OwnerId) -> list[TopicSearchMatch]:
+        search_key = normalize_topic(topic)
+        if not search_key:
+            raise HTTPException(422, "Topic must not be blank.")
+        references = db.list_completed_result_references(db_path, owner_id)
+        if not references:
+            return []
+
+        storage = None
+        matches = []
+        for reference in references:
+            job_id = reference["job_id"]
+            try:
+                if storage is None:
+                    storage = storage_factory()
+                result = AnalysisResult.model_validate(storage.get_json(reference["result_key"]))
+                if result.job_id != job_id:
+                    raise ValueError("Stored result does not match its job.")
+            except (BotoCoreError, ClientError, OSError, ValueError) as exc:
+                logger.warning("Could not read analysis result for topic search on job %s (%s)", job_id, type(exc).__name__)
+                raise HTTPException(502, "Could not retrieve a stored analysis result for topic search.") from exc
+
+            for group in result.topics or group_topics(result.findings):
+                if normalize_topic(group.name) == search_key:
+                    matches.append(TopicSearchMatch(
+                        job_id=job_id, title=reference["title"], topic=group.name,
+                        moments=[
+                            moment if moment.feeling is not None else moment.model_copy(update={
+                                "feeling": moment.kind if moment.kind in ("happiness", "sadness") else "unclear",
+                            })
+                            for moment in group.moments
+                        ],
+                    ))
+        return matches
 
     @app.get("/sessions/{job_id}", response_model_exclude_none=True)
     def get_session(job_id: str, owner_id: OwnerId) -> SessionStatus:

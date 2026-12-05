@@ -38,31 +38,46 @@ def test_mock_analysis_keeps_client_evidence_and_builds_youtube_playback():
     assert parse_qs(urlparse(quote.playback.url).query) == {"v": ["7LD8iC4NqXM"], "t": ["135s"]}
 
 
-def test_analysis_drops_unverified_items_and_keeps_valid_evidence_in_a_mixed_item():
-    proposal = json.loads(MockAnalysisModel().propose(TURNS, JOB.role_map))
-    finding, = proposal["findings"]
-    invented = {"turn_id": "t2", "text": "I loved my job."}
-    therapist = {"turn_id": "t1", "text": TURNS[0].text}
-    proposal["findings"].append({**finding, "id": "bad-finding", "evidence": [invented]})
-    proposal["follow_up_questions"][0]["evidence"].append(therapist)
-    proposal["follow_up_questions"].append({"id": "bad-question", "question": "What changed?", "evidence": [therapist]})
+def test_analysis_rejects_whole_items_with_bad_references_and_keeps_valid_items():
+    proposal = {
+        "findings": [
+            {"topic": "work", "feeling": "sadness", "client_turn_ids": ["t2"]},
+            {"topic": "work", "feeling": "happiness", "client_turn_ids": ["t2", "invented-turn"]},
+            {"topic": "work", "feeling": "mixed", "client_turn_ids": []},
+        ],
+        "follow_up_questions": [
+            {"question": "What changed?", "client_turn_ids": ["t2", "t1"]},
+            {"question": "What was hardest?", "client_turn_ids": ["t2"]},
+        ],
+    }
     model = Mock()
     model.propose.return_value = json.dumps(proposal)
 
     media_job = JOB.model_copy(update={"source_type": "media"})
     result = analyze(media_job, TURNS, model)
 
-    assert [item.id for item in result.findings] == [finding["id"]]
+    finding, = result.findings
+    assert (finding.topic, finding.feeling) == ("work", "sadness")
     question, = result.follow_up_questions
-    assert [quote.turn_id for quote in question.evidence] == ["t2"]
-    assert question.evidence[0].playback is None
+    assert question.question == "What was hardest?"
+    quote, = finding.evidence
+    assert question.evidence == [quote]
+    assert (quote.turn_id, quote.speaker, quote.text, quote.start_time, quote.end_time) == (
+        "t2", "Speaker 1", TURNS[1].text, 15, 19,
+    )
+    assert quote.playback is None
+    assert [item.model_dump() for item in result.rejected_items] == [
+        {"item_type": "finding", "exchange_index": 0, "item_index": 1, "reason": "missing_turn"},
+        {"item_type": "finding", "exchange_index": 0, "item_index": 2, "reason": "no_client_evidence"},
+        {"item_type": "follow_up_question", "exchange_index": 0, "item_index": 0, "reason": "therapist_turn"},
+    ]
     model.propose.assert_called_once()
 
 
 def test_format_error_gets_one_retry_with_field_feedback():
     corrected = MockAnalysisModel().propose(TURNS, JOB.role_map)
     proposal = json.loads(corrected)
-    proposal["findings"][0]["evidence"] = "not an array"
+    proposal["findings"][0]["client_turn_ids"] = "not an array"
     model = Mock()
     model.propose.side_effect = [json.dumps(proposal), corrected]
 
@@ -71,7 +86,7 @@ def test_format_error_gets_one_retry_with_field_feedback():
     assert result.findings[0].evidence[0].turn_id == "t2"
     assert model.propose.call_count == 2
     feedback = model.propose.call_args.kwargs["format_feedback"]
-    assert "findings[0].evidence" in feedback
+    assert "findings[0].client_turn_ids" in feedback
     assert "not an array" not in feedback
 
 
@@ -119,6 +134,66 @@ def test_configured_provider_sends_strict_schema_and_retries_truncated_output(tm
         assert object_schema["additionalProperties"] is False
         assert set(object_schema["required"]) == set(object_schema["properties"])
     assert "Invalid JSON" in second["messages"][-1]["content"]
+
+
+def test_long_transcript_sends_overlapping_exchanges_and_retains_distinct_feelings(monkeypatch):
+    sample_text = {
+        1: "I loved training people at work.",
+        3: "I felt sad closing the shop alone.",
+        6: "Were you sad about work?",
+        7: "No, mostly frustrated.",
+        9: "I felt relieved and worried about going back.",
+        11: "My next shift starts at seven.",
+    }
+    turns = [
+        Turn(
+            id=f"t{index}", speaker=f"Speaker {index % 2}",
+            text=sample_text.get(index, f"Turn {index}"),
+            start_time=index, end_time=index + 1,
+        )
+        for index in range(12)
+    ]
+    requests = []
+    shared_finding = {"topic": "work", "feeling": "frustration", "client_turn_ids": ["t7"]}
+    responses = iter([
+        [
+            {"topic": "work", "feeling": "happiness", "client_turn_ids": ["t1"]},
+            {"topic": "work", "feeling": "sadness", "client_turn_ids": ["t3"]},
+            shared_finding,
+        ],
+        [
+            shared_finding,
+            {"topic": "work", "feeling": "mixed", "client_turn_ids": ["t9"]},
+            {"topic": "work", "feeling": "unclear", "client_turn_ids": ["t11"]},
+            {"topic": "work", "feeling": "happiness", "client_turn_ids": ["t1"]},
+        ],
+    ])
+
+    def respond(request):
+        payload = json.loads(request.content)
+        requests.append(json.loads(payload["messages"][1]["content"]))
+        proposal = {"findings": next(responses), "follow_up_questions": []}
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(proposal)}}],
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(llm.httpx, "post", client.post)
+        result = analyze(JOB, turns[::-1], OpenAIAnalysisModel("test-key", ANALYSIS_LLM_MODEL))
+
+    assert [[turn["turn_id"] for turn in request["turns"]] for request in requests] == [
+        [f"t{index}" for index in range(8)], [f"t{index}" for index in range(6, 12)],
+    ]
+    assert requests[1]["turns"][:2] == [
+        {"turn_id": "t6", "role": "therapist", "text": "Were you sad about work?"},
+        {"turn_id": "t7", "role": "client", "text": "No, mostly frustrated."},
+    ]
+    assert {finding.topic for finding in result.findings} == {"work"}
+    assert [(finding.feeling, finding.evidence[0].turn_id) for finding in result.findings] == [
+        ("happiness", "t1"), ("sadness", "t3"), ("frustration", "t7"), ("mixed", "t9"), ("unclear", "t11"),
+    ]
+    rejection, = result.rejected_items
+    assert (rejection.exchange_index, rejection.item_index, rejection.reason) == (1, 3, "outside_exchange")
 
 
 def test_provider_refusal_does_not_enter_the_format_retry(monkeypatch):

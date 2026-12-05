@@ -158,6 +158,13 @@ def test_compose_recovers_same_job_after_worker_and_stack_restart(compose):
         assert client.get(f"{session_url}/transcript").raise_for_status().json() == transcript
         assert client.get(f"{session_url}/result").raise_for_status().json() == result
         assert client.get(playback["url"]).raise_for_status().content == clip.content
+        topic_path = "/sessions/topics/search"
+        matches = client.get(topic_path, params={"topic": " MOCK  finding "}).raise_for_status().json()
+        assert matches == [{
+            "job_id": job_id, "title": manifest[0]["title"], "topic": result["topics"][0]["name"],
+            "moments": result["topics"][0]["moments"],
+        }]
+        assert client.get(topic_path, params={"topic": "Mock finding"}, headers=OTHER_HEADERS).raise_for_status().json() == []
     signed_path = httpx.URL(signed_url).raw_path.decode()
     assert httpx.get(f"{api_url}{signed_path}", trust_env=False).raise_for_status().content == clip.content
 

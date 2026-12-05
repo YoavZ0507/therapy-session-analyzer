@@ -24,21 +24,14 @@ def test_provider_adapters_share_the_transcript_contract(tmp_path, monkeypatch):
     monkeypatch.setenv("USE_MOCK_LLM", "false")
     monkeypatch.setenv("LLM_API_KEY", "test-openai")
     requests = []
-    real_quote = {"turn_id": "t2", "text": "Work was hard."}
     proposal = {
         "findings": [
-            {
-                "id": "work", "kind": "sadness", "topic": "Work",
-                "summary": "The client described work as hard.",
-                "evidence": [real_quote, {"turn_id": "t2", "text": "I left my job."}],
-            },
+            {"topic": "Work", "feeling": "sadness", "client_turn_ids": ["t2"]},
+            {"topic": "Work", "feeling": "happiness", "client_turn_ids": ["invented"]},
         ],
         "follow_up_questions": [
-            {"id": "work-detail", "question": "What was hardest at work?", "evidence": [real_quote]},
-            {
-                "id": "therapist-only", "question": "How was work?",
-                "evidence": [{"turn_id": "t1", "text": "How was work?"}],
-            },
+            {"question": "What was hardest at work?", "client_turn_ids": ["t2"]},
+            {"question": "How was work?", "client_turn_ids": ["t1"]},
         ],
     }
 
@@ -87,10 +80,9 @@ def test_provider_adapters_share_the_transcript_contract(tmp_path, monkeypatch):
     assert first_payload["response_format"]["json_schema"]["strict"] is True
     assert json.loads(first_payload["messages"][1]["content"]) == {
         "turns": [
-            {"id": "t1", "speaker": "Speaker 0", "text": "How was work?"},
-            {"id": "t2", "speaker": "Speaker 1", "text": "Work was hard."},
+            {"turn_id": "t1", "role": "therapist", "text": "How was work?"},
+            {"turn_id": "t2", "role": "client", "text": "Work was hard."},
         ],
-        "role_map": role_map,
     }
     retry_messages = json.loads(openai_retry.content)["messages"]
     assert retry_messages[:-1] == first_payload["messages"]
@@ -98,9 +90,13 @@ def test_provider_adapters_share_the_transcript_contract(tmp_path, monkeypatch):
 
     finding, = result.findings
     question, = result.follow_up_questions
-    assert (finding.id, question.id) == ("work", "work-detail")
+    assert (finding.topic, finding.feeling, question.question) == ("Work", "sadness", "What was hardest at work?")
     quote, = finding.evidence
     assert question.evidence == [quote]
     assert (quote.turn_id, quote.text, quote.start_time, quote.end_time) == (
         "t2", "Work was hard.", 0.9, 1.8,
     )
+    assert quote.speaker == "Speaker 1"
+    assert [(item.item_type, item.reason) for item in result.rejected_items] == [
+        ("finding", "missing_turn"), ("follow_up_question", "therapist_turn"),
+    ]

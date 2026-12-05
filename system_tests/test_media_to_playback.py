@@ -14,7 +14,6 @@ from botocore.exceptions import ClientError
 from fastapi.testclient import TestClient
 
 from analysis_worker import __main__ as analysis_worker
-from analysis_worker import llm
 from media_worker import __main__ as media_worker
 from media_worker.ffmpeg import FFmpeg
 from session_api import events_consumer
@@ -94,8 +93,15 @@ def test_media_upload_through_all_workers_to_owner_quote_playback(tmp_path, monk
     for worker in (media_worker, transcription_worker, analysis_worker):
         monkeypatch.setattr(worker, "load_dotenv", Mock())
     monkeypatch.setenv("USE_MOCK_DEEPGRAM", "true")
-    monkeypatch.setenv("USE_MOCK_LLM", "true")
-    monkeypatch.setattr(llm, "PROJECT_ENV_FILE", tmp_path / ".env")
+    model = Mock()
+    model.propose.return_value = json.dumps({
+        "findings": [
+            {"topic": "work", "feeling": "unclear", "client_turn_ids": ["t2"]},
+            {"topic": "work", "feeling": "sadness", "client_turn_ids": ["t2", "t1"]},
+        ],
+        "follow_up_questions": [{"question": "What was hard about work?", "client_turn_ids": ["t2"]}],
+    })
+    monkeypatch.setattr(analysis_worker, "create_analysis_model", lambda: model)
 
     prepared_audio = wav_bytes(2)
     quote_audio = wav_bytes(0.9)
@@ -217,10 +223,15 @@ def test_media_upload_through_all_workers_to_owner_quote_playback(tmp_path, monk
         assert response.status_code == 200
         result = response.json()
         assert result["job_id"] == job_id
-        quote, = result["findings"][0]["evidence"]
+        finding, = result["findings"]
+        assert result["topics"] == [{"name": "work", "moments": [finding]}]
+        quote, = finding["evidence"]
+        assert result["rejected_items"] == [
+            {"item_type": "finding", "exchange_index": 0, "item_index": 1, "reason": "therapist_turn"},
+        ]
         assert result["follow_up_questions"][0]["evidence"] == [quote]
         assert quote["turn_id"] == client_turn["id"]
-        for field in ("text", "start_time", "end_time"):
+        for field in ("speaker", "text", "start_time", "end_time"):
             assert quote[field] == client_turn[field]
         playback = quote["playback"]
         assert playback["type"] == "audio_clip"

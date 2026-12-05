@@ -1,5 +1,6 @@
 """Exercise one analysis job with local storage and event doubles."""
 
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -44,6 +45,45 @@ def storage_with_transcript():
     storage.get_json.side_effect = get_json
     storage.put_json.side_effect = objects.__setitem__
     return storage, objects
+
+
+@pytest.mark.parametrize("source_type", [SourceType.TRANSCRIPT, SourceType.MEDIA])
+def test_grouped_topic_moments_keep_chronological_order_and_playback(storage_with_transcript, source_type):
+    storage, objects = storage_with_transcript
+    objects[JOB.transcript_key] = [
+        {**TURNS[0], "text": "I loved training a new coworker."},
+        {**TURNS[0], "id": "t2", "text": "I was sad when I closed alone.", "start_time": 9, "end_time": 11},
+        {**TURNS[0], "id": "t3", "text": "It was nice to help someone learn.", "start_time": 13, "end_time": 15},
+    ]
+    job = JOB.model_copy(update={"source_type": source_type, "audio_key": "audio/job-1.wav"})
+    model = Mock()
+    model.propose.return_value = json.dumps({
+        "findings": [
+            {"topic": "Work  shifts", "feeling": "sadness", "client_turn_ids": ["t2"]},
+            {"topic": "work shifts", "feeling": "happiness", "client_turn_ids": ["t3", "t1"]},
+        ],
+        "follow_up_questions": [],
+    })
+    publish = Mock()
+
+    process_analysis_job(job, storage, publish, model)
+
+    result = objects[RESULT_KEY]
+    topic, = result["topics"]
+    assert topic["name"] == "Work shifts"
+    earlier, later = topic["moments"]
+    assert (earlier["feeling"], later["feeling"]) == ("happiness", "sadness")
+    assert [quote["turn_id"] for quote in earlier["evidence"]] == ["t3", "t1"]
+    assert (earlier, later) == (result["findings"][1], result["findings"][0])
+    quotes = [*earlier["evidence"], *later["evidence"]]
+    assert all(quote["speaker"] == "Speaker 0" for quote in quotes)
+    if source_type == SourceType.MEDIA:
+        assert [quote["playback"]["url"].rsplit("/", 1)[-1] for quote in quotes] == ["quote-2", "quote-3", "quote-1"]
+        clip_job = publish.call_args.args[1]
+        assert [clip.start_time for clip in clip_job.quote_clips] == [9, 13, 2]
+    else:
+        assert [quote["playback"]["url"].rsplit("&t=", 1)[-1] for quote in quotes] == ["13s", "2s", "9s"]
+    model.propose.assert_called_once()
 
 
 def test_result_is_saved_before_completion_is_published(storage_with_transcript):
@@ -153,8 +193,23 @@ def test_cached_result_must_belong_to_the_same_job(storage_with_transcript):
 
 def test_media_analysis_retries_clip_dispatch_without_reanalyzing_or_finishing(storage_with_transcript):
     storage, objects = storage_with_transcript
-    job = JOB.model_copy(update={"source_type": SourceType.MEDIA, "audio_key": "audio/job-1.wav"})
-    model = Mock(wraps=MockAnalysisModel())
+    job = JOB.model_copy(update={
+        "source_type": SourceType.MEDIA, "audio_key": "audio/job-1.wav",
+        "role_map": {"Speaker 0": "client", "Speaker 1": "therapist"},
+    })
+    objects[JOB.transcript_key] = [*TURNS, {
+        "id": "t2", "speaker": "Speaker 0", "text": "I was happy training people.", "start_time": 6, "end_time": 8,
+    }, {
+        "id": "t3", "speaker": "Speaker 1", "text": "Were you sad about work?", "start_time": 9, "end_time": 10,
+    }]
+    model = Mock()
+    model.propose.return_value = json.dumps({
+        "findings": [
+            {"topic": "work", "feeling": "unclear", "client_turn_ids": ["t1"]},
+            {"topic": "work", "feeling": "sadness", "client_turn_ids": ["t2", "t3"]},
+        ],
+        "follow_up_questions": [{"question": "What was difficult?", "client_turn_ids": ["t1"]}],
+    })
     publish = Mock(side_effect=[None, None, ConnectionError("Media queue unavailable"), None, None])
 
     with pytest.raises(ConnectionError, match="Media queue unavailable"):
@@ -170,7 +225,11 @@ def test_media_analysis_retries_clip_dispatch_without_reanalyzing_or_finishing(s
         JobStage.ANALYZING, JobStage.CLIPPING_QUOTES, JobStage.CLIPPING_QUOTES,
     ]
     playback = {"type": "audio_clip", "url": "/sessions/job-1/quotes/quote-1"}
-    assert objects[RESULT_KEY]["findings"][0]["evidence"][0]["playback"] == playback
+    finding, = objects[RESULT_KEY]["findings"]
+    assert finding["evidence"][0]["playback"] == playback
     assert objects[RESULT_KEY]["follow_up_questions"][0]["evidence"][0]["playback"] == playback
+    assert objects[RESULT_KEY]["rejected_items"] == [
+        {"item_type": "finding", "exchange_index": 0, "item_index": 1, "reason": "therapist_turn"},
+    ]
     storage.put_json.assert_called_once()
     model.propose.assert_called_once()
