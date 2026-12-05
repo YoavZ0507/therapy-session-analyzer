@@ -37,6 +37,9 @@ def initialize(path: Path) -> None:
                 status TEXT NOT NULL,
                 media_key TEXT,
                 transcript_key TEXT,
+                excerpt_fingerprint TEXT,
+                analysis_fingerprint TEXT,
+                analysis_prompt TEXT,
                 result_key TEXT,
                 audio_key TEXT,
                 quote_clips TEXT,
@@ -48,6 +51,9 @@ def initialize(path: Path) -> None:
         """)
         columns = {column[1] for column in connection.execute("PRAGMA table_info(jobs)")}
         additions = {
+            "excerpt_fingerprint": "TEXT",
+            "analysis_fingerprint": "TEXT",
+            "analysis_prompt": "TEXT",
             "result_key": "TEXT",
             "audio_key": "TEXT",
             "quote_clips": "TEXT",
@@ -58,6 +64,7 @@ def initialize(path: Path) -> None:
         for name, definition in additions.items():
             if name not in columns:
                 connection.execute(f"ALTER TABLE jobs ADD COLUMN {name} {definition}")
+        connection.execute("CREATE INDEX IF NOT EXISTS jobs_owner_excerpt ON jobs (owner_id, excerpt_fingerprint)")
 
 
 def insert_job(
@@ -69,19 +76,78 @@ def insert_job(
     stage: JobStage,
     media_key: str | None = None,
     transcript_key: str | None = None,
-) -> None:
+    excerpt_fingerprint: str | None = None,
+    analysis_fingerprint: str | None = None,
+    audio_key: str | None = None,
+    role_map: dict[str, str] | None = None,
+) -> sqlite3.Row | None:
     with closing(sqlite3.connect(path)) as connection, connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute("BEGIN IMMEDIATE")
+        if excerpt_fingerprint is not None and analysis_fingerprint is not None:
+            match = _matching_analysis(
+                connection, owner_id, excerpt_fingerprint, analysis_fingerprint, submission.role_map,
+            )
+            if match is not None:
+                return match
         connection.execute(
             """
             INSERT INTO jobs
-                (job_id, owner_id, title, source_type, stage, status, media_key, transcript_key)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (job_id, owner_id, title, source_type, stage, status, media_key, transcript_key,
+                 excerpt_fingerprint, analysis_fingerprint, analysis_prompt, audio_key, role_map, roles_dispatched)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 job_id, owner_id, submission.title, submission.source_type.value, stage.value,
-                JobStatus.WAITING.value, media_key, transcript_key,
+                JobStatus.WAITING.value, media_key, transcript_key, excerpt_fingerprint, analysis_fingerprint,
+                submission.analysis_prompt, audio_key, json.dumps(role_map, sort_keys=True) if role_map else None,
+                int(stage == JobStage.QUEUED_ANALYSIS and submission.source_type == "media"),
             ),
         )
+        return None
+
+
+def _matching_analysis(
+    connection: sqlite3.Connection, owner_id: str, excerpt: str, analysis: str,
+    role_map: dict[str, str] | None,
+) -> sqlite3.Row | None:
+    roles = json.dumps(role_map, sort_keys=True) if role_map is not None else None
+    return connection.execute(
+        """
+        SELECT job_id, title, stage, status, transcript_key
+        FROM jobs
+        WHERE owner_id = ? AND excerpt_fingerprint = ? AND analysis_fingerprint = ?
+          AND (? IS NULL OR role_map = ?) AND status != ?
+        ORDER BY rowid
+        LIMIT 1
+        """,
+        (owner_id, excerpt, analysis, roles, roles, JobStatus.FAILED.value),
+    ).fetchone()
+
+
+def find_matching_analysis(
+    path: Path, owner_id: str, excerpt: str, analysis: str, role_map: dict[str, str] | None,
+) -> sqlite3.Row | None:
+    with closing(sqlite3.connect(path)) as connection:
+        connection.row_factory = sqlite3.Row
+        return _matching_analysis(connection, owner_id, excerpt, analysis, role_map)
+
+
+def find_matching_excerpt(path: Path, owner_id: str, fingerprint: str) -> sqlite3.Row | None:
+    with closing(sqlite3.connect(path)) as connection:
+        connection.row_factory = sqlite3.Row
+        return connection.execute(
+            """
+            SELECT job_id, transcript_key, audio_key, role_map
+            FROM jobs
+            WHERE owner_id = ? AND excerpt_fingerprint = ?
+              AND (transcript_key IS NOT NULL OR status != ?)
+            ORDER BY (transcript_key IS NOT NULL AND (source_type = 'transcript' OR audio_key IS NOT NULL)) DESC,
+                     transcript_key IS NOT NULL DESC, role_map IS NOT NULL DESC, rowid
+            LIMIT 1
+            """,
+            (owner_id, fingerprint, JobStatus.FAILED.value),
+        ).fetchone()
 
 
 def mark_failed(path: Path, job_id: str, error: str) -> None:
@@ -205,7 +271,7 @@ def get_role_confirmation_job(path: Path, owner_id: str, job_id: str) -> sqlite3
         return connection.execute(
             """
             SELECT job_id, title, source_type, stage, status, error,
-                   transcript_key, audio_key, role_map, roles_dispatched
+                   transcript_key, audio_key, role_map, roles_dispatched, analysis_prompt
             FROM jobs WHERE owner_id = ? AND job_id = ?
             """,
             (owner_id, job_id),

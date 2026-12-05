@@ -83,7 +83,7 @@ def test_database_failure_leaves_delivery_unacknowledged_and_reconnects(tmp_path
     second_channel.basic_ack.assert_called_once_with(delivery_tag=2)
 
 
-def test_initialize_adds_result_key_to_existing_database(tmp_path):
+def test_initialize_adds_artifact_and_excerpt_fields_to_existing_database(tmp_path):
     db_path = tmp_path / "jobs.sqlite"
     with closing(sqlite3.connect(db_path)) as connection, connection:
         connection.execute("""
@@ -111,5 +111,7 @@ def test_initialize_adds_result_key_to_existing_database(tmp_path):
     )
 
     with closing(sqlite3.connect(db_path)) as connection:
-        row = connection.execute("SELECT title, transcript_key, result_key, status FROM jobs").fetchone()
-    assert row == ("Existing", "original.json", "result.json", "finished")
+        row = connection.execute(
+            "SELECT title, transcript_key, result_key, status, excerpt_fingerprint FROM jobs"
+        ).fetchone()
+    assert row == ("Existing", "original.json", "result.json", "finished", None)

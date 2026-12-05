@@ -62,6 +62,7 @@ services:
     environment:
       <<: *python-environment
       SESSION_DB_PATH: /data/sessions.sqlite
+      USE_MOCK_LLM: ${USE_MOCK_LLM:-true}
       SESSION_TRACE_CONSOLE: ${SESSION_TRACE_CONSOLE:-false}
       SESSION_USER_1_ID: ${SESSION_USER_1_ID:-reviewer-1}
       SESSION_USER_1_TOKEN: ${SESSION_USER_1_TOKEN:-}

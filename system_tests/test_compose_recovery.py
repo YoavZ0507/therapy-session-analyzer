@@ -167,6 +167,23 @@ def test_compose_recovers_same_job_after_worker_and_stack_restart(compose):
             "moments": result["topics"][0]["moments"],
         }]
         assert client.get(topic_path, params={"topic": "Mock finding"}, headers=OTHER_HEADERS).raise_for_status().json() == []
+        repeated = client.post("/sessions", files={
+            "sessions": (None, json.dumps([{**manifest[0], "title": "Same excerpt, different title"}])),
+            "video": ("renamed.mp4", video, "video/mp4"),
+        })
+        assert repeated.status_code == 202
+        repeated_job, = repeated.json()
+        assert repeated_job["excerpt_match"] == {"job_id": job_id, "transcript_ready": True}
+        assert (repeated_job["job_id"], repeated_job["stage"]) == (job_id, "completed")
+        revised = client.post("/sessions", files={
+            "sessions": (None, json.dumps([{**manifest[0], "analysis_prompt": "Focus on work."}])),
+            "video": ("renamed.mp4", video, "video/mp4"),
+        }).raise_for_status().json()[0]
+        assert revised["job_id"] != job_id
+        assert revised["stage"] == "queued_analysis"
+        revision_url = f"/sessions/{revised['job_id']}"
+        assert client.get(f"{revision_url}/transcript").raise_for_status().json() == transcript
+        wait_for_stage(client, revision_url, "completed")
     signed_path = httpx.URL(signed_url).raw_path.decode()
     assert httpx.get(f"{api_url}{signed_path}", trust_env=False).raise_for_status().content == clip.content
 

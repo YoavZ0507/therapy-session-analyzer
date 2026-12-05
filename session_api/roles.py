@@ -56,6 +56,7 @@ def confirm_roles(
         audio_key=job["audio_key"],
         source_type=job["source_type"],
         role_map=confirmation.role_map,
+        analysis_prompt=job["analysis_prompt"],
     )
     now = time()
     until = now + DISPATCH_LEASE_SECONDS

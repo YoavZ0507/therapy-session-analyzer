@@ -39,6 +39,7 @@ class AnalysisModel(Protocol):
         role_map: Mapping[str, str],
         *,
         format_feedback: str | None = None,
+        analysis_prompt: str | None = None,
     ) -> str: ...
 
 
@@ -53,6 +54,7 @@ class MockAnalysisModel:
         role_map: Mapping[str, str],
         *,
         format_feedback: str | None = None,
+        analysis_prompt: str | None = None,
     ) -> str:
         turn = next((turn for turn in turns if role_map.get(turn.speaker) == "client" and turn.text.strip()), None)
         if turn is None:
@@ -81,6 +83,7 @@ class OpenAIAnalysisModel:
         role_map: Mapping[str, str],
         *,
         format_feedback: str | None = None,
+        analysis_prompt: str | None = None,
     ) -> str:
         input_data = {
             "turns": [
@@ -92,6 +95,8 @@ class OpenAIAnalysisModel:
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": json.dumps(input_data, ensure_ascii=False)},
         ]
+        if analysis_prompt is not None:
+            messages.append({"role": "user", "content": f"Focus the analysis on this request. {analysis_prompt}"})
         if format_feedback is not None:
             messages.append({
                 "role": "user",

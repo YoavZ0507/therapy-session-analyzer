@@ -11,6 +11,7 @@ services:
     ports: !override
       - "127.0.0.1::8000"
     environment:
+      USE_MOCK_LLM: "true"
       SESSION_TRACE_CONSOLE: "true"
       SESSION_USER_1_ID: recovery-reviewer
       SESSION_USER_1_TOKEN: recovery-owner-token

@@ -8,6 +8,7 @@ COPY session_api/requirements.txt /tmp/requirements-session.txt
 RUN python -m pip install --no-cache-dir -r /tmp/requirements-shared.txt -r /tmp/requirements-session.txt
 
 COPY shared/ ./shared/
+COPY project_models.py ./
 COPY session_api/ ./session_api/
 
 EXPOSE 8000

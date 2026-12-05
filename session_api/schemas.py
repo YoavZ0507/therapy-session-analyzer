@@ -13,8 +13,13 @@ Role = Literal["client", "therapist"]
 Seconds = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 
-class MediaSubmission(BaseModel):
+class SessionSubmission(BaseModel):
     title: NonEmptyText
+    analysis_prompt: NonEmptyText | None = None
+    role_map: dict[str, Role] | None = None
+
+
+class MediaSubmission(SessionSubmission):
     source_type: Literal[SourceType.MEDIA]
     media_kind: MediaKind
     file_field: NonEmptyText
@@ -34,11 +39,9 @@ class MediaSubmission(BaseModel):
         return self
 
 
-class TranscriptSubmission(BaseModel):
-    title: NonEmptyText
+class TranscriptSubmission(SessionSubmission):
     source_type: Literal[SourceType.TRANSCRIPT]
     turns: list[Turn] = Field(min_length=1)
-    role_map: dict[str, Role] | None = None
     youtube_url: HttpUrl
     excerpt_start_seconds: Seconds = 0
 
@@ -63,6 +66,11 @@ class RoleConfirmation(BaseModel):
     role_map: dict[str, Role] = Field(min_length=1)
 
 
+class ExcerptMatch(BaseModel):
+    job_id: str
+    transcript_ready: bool
+
+
 class SubmissionResult(BaseModel):
     index: int
     title: str | None = None
@@ -70,6 +78,7 @@ class SubmissionResult(BaseModel):
     stage: JobStage | None = None
     status: JobStatus | None = None
     error: str | None = None
+    excerpt_match: ExcerptMatch | None = None
 
 
 class SessionStatus(BaseModel):

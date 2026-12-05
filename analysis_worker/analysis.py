@@ -42,13 +42,14 @@ def _format_feedback(error: ValidationError) -> str:
 
 
 def _get_proposal(job: AnalysisJobMessage, turns: Sequence[Turn], model: AnalysisModel) -> AnalysisProposal:
-    response = model.propose(turns, job.role_map)
+    options = {"analysis_prompt": job.analysis_prompt} if job.analysis_prompt is not None else {}
+    response = model.propose(turns, job.role_map, **options)
     try:
         return AnalysisProposal.model_validate_json(response, strict=True)
     except ValidationError as error:
         feedback = _format_feedback(error)
 
-    response = model.propose(turns, job.role_map, format_feedback=feedback)
+    response = model.propose(turns, job.role_map, format_feedback=feedback, **options)
     try:
         return AnalysisProposal.model_validate_json(response, strict=True)
     except ValidationError:

@@ -8,7 +8,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 
 **Milestone 4 is in progress.** The Analysis Worker verifies and groups moments by topic, and the Session API can find them across an authenticated user's completed sessions. The next task is demonstrating the two-session search and playback in Requestly.
 
-**Milestone 5 is in progress.** New session results include up to three evidence-backed questions with a brief rationale. The next implementation task is identifying repeat submissions for the same owner and excerpt so saved transcripts can be reused.
+**Milestone 5 is in progress.** New results include up to three evidence-backed questions with a rationale. The Session API reuses an existing job for the same owner, excerpt, and analysis settings. When the settings change, it can run a new analysis using the saved transcript. The next implementation task is adding a session review feature.
 
 | Step | Scope | Status |
 |---|---|---|
@@ -28,12 +28,15 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 | 13 | Find topic examples across an owner's sessions. | Implemented. Local tests cover two matches, titles, playback references, legacy results, and owner isolation. |
 | 14 | Demonstrate topic search and playback across two sessions in Requestly. | Manual verification pending. |
 | 15 | Generate up to three next-session questions with rationales and verified evidence. | Implemented. Local tests cover the session-wide limit, deduplication, invalid citations, insufficient evidence, and playback. |
-| 16 | Reuse saved transcripts and analyses on repeat submission. | Pending. |
-| 17 | Add a session review feature and verify the complete Milestone 5 workflow. | Pending. |
+| 16 | Identify repeat submissions by owner and excerpt. | Implemented. Tests cover media content and cut parameters, transcript provenance, a ready transcript, and owner isolation. |
+| 17 | Reuse saved transcripts and analyses on repeat submission. | Implemented. Tests cover identical and concurrent requests, prompt and role changes, and reuse after restart. |
+| 18 | Add a session review feature and verify the complete Milestone 5 workflow. | Pending. |
 
 ## Current capabilities
 
-- Submit a single session or a batch of full media files, pre-cut clips, or transcripts with known speaker roles. Each valid item gets a job ID. Invalid items receive individual errors.
+- Submit a single session or a batch of full media files, pre-cut clips, or transcripts with known speaker roles. Each accepted item gets a new or existing job ID. Invalid items receive individual errors.
+- Identify an earlier submission of the same excerpt by the same owner and report whether it has a saved transcript.
+- Reuse the existing job for matching analysis settings, or enqueue analysis of the saved transcript when the prompt or speaker roles change.
 - List an owner's sessions and read a job's stage, status, and failure reason.
 - Identify the owner of every session request from a bearer token. Two separately configured test users can submit and retrieve their own sessions.
 - Consume worker events from RabbitMQ and record progress, transcript keys, and result keys in SQLite.
@@ -148,7 +151,7 @@ The API derives the caller's owner ID from `Authorization: Bearer <token>` on al
 
 | Implemented endpoint | Behavior |
 |---|---|
-| `POST /sessions` | Accepts `multipart/form-data` with a text field named `sessions` containing a JSON array, including for single submissions. Returns `202` with one outcome per item in input order. |
+| `POST /sessions` | Accepts `multipart/form-data` with a text field named `sessions` containing a JSON array, including for single submissions. Returns `202` with one outcome per item in input order. A repeated excerpt can include `excerpt_match`. |
 | `GET /sessions` | Lists the owner's sessions, newest first. |
 | `GET /sessions/topics/search?topic=work` | Returns the authenticated owner's completed sessions that match the topic. Each match contains `job_id`, `title`, `topic`, and `moments`. |
 | `GET /sessions/{job_id}` | Returns the title, source type, stage, status, and failure reason when present. |
@@ -187,6 +190,14 @@ In an analysis result, find an `audio_clip` entry under a finding or follow-up q
 
 ### Session request details
 
+For media, the Session API fingerprints the uploaded bytes, the full or pre-cut mode, and the cut parameters. For transcript submissions it fingerprints the submitted turns, YouTube URL, and excerpt start time. Titles, upload names, multipart field names, and speaker-role assignments are independent of excerpt identity. SQLite stores the fingerprint next to the job and looks up matches by owner and fingerprint.
+
+An item can include an optional `analysis_prompt` to focus the analysis. The analysis fingerprint uses that prompt, the configured analysis model, the mock or real provider mode, and the analysis contract version from `project_models.py`. The worker uses the prompt as extra guidance in the existing model contract. Speaker roles are matched separately using the stored role map. For media submitted without roles, an identical repeat returns the first matching job for those analysis settings, including its existing role confirmation state. When a new analysis reuses media and no override is supplied, it uses the source session's confirmed roles when available. Provide a `role_map` on a media repeat to use different roles once its transcript and prepared audio are saved.
+
+When the API finds a previous matching job it includes `excerpt_match` with that job's `job_id` and `transcript_ready`. If the analysis settings also match, the top-level `job_id` identifies that existing job, with its current title and status. This path publishes no new messages. The database checks again when inserting a job so concurrent identical submissions publish only once.
+
+Changed settings get a new job ID. For a saved media transcript, the job also shares the prepared audio so the new result can produce its own quote clips. Media without confirmed roles waits for role confirmation on the new job. If the matching media is still being transcribed, a request with changed settings reports that the caller can retry once the transcript is ready. Jobs from before fingerprinting remain readable. Jobs that have only an excerpt fingerprint can supply saved artifacts for a new analysis.
+
 - **Media input.** Provide `title`, `source_type: "media"`, `media_kind`, and `file_field`. The value of `file_field` names the multipart file part. For `full`, also provide `start_seconds` and `duration_seconds`. For `clip`, attach the pre-cut file and omit the cutting times.
 - **Transcript input.** Provide `title`, `source_type: "transcript"`, `turns`, and `youtube_url`. Provide `excerpt_start_seconds` when the excerpt starts after the beginning of the original video. If speaker labels are anything other than `client` and `therapist`, provide a `role_map` covering every speaker.
 - **Submission failures.** A missing attachment produces an error for that item while the batch continues. If RabbitMQ does not confirm dispatch for a stored job, its response and SQLite record report `failed`.
@@ -201,7 +212,7 @@ Each job keeps its `job_id` throughout processing. The [Pydantic message models]
 |---|---|---|
 | `media.jobs` · `MediaJobMessage` | Session API or Analysis Worker → Media Worker | The API publishes `prepare` with an uploaded file key and any cutting times. The Analysis Worker publishes `clip_quotes` with the prepared audio key in `media_key`, quote IDs and ranges in `quote_clips`, and the saved analysis `result_key`. |
 | `transcribe.jobs` · `TranscribeJobMessage` | Media Worker → Transcription Worker | `job_id` and `audio_key`. The media preparation handler publishes after saving the WAV. The transcription consumer validates the message and uses the configured transcriber. |
-| `analysis.jobs` · `AnalysisJobMessage` | Session API → Analysis Worker | `job_id`, `transcript_key`, `source_type`, and `role_map`, with audio or YouTube metadata as applicable. The API publishes for uploaded transcripts with known roles and for media sessions after role confirmation. The worker validates and consumes these messages. |
+| `analysis.jobs` · `AnalysisJobMessage` | Session API → Analysis Worker | `job_id`, `transcript_key`, `source_type`, and `role_map`, with audio or YouTube metadata as applicable. The optional `analysis_prompt` carries additional guidance. The API publishes for eligible transcript uploads, role confirmations, and reanalysis with known roles. The worker validates and consumes these messages. |
 | `job.events` · `JobEventMessage` | Workers → Session API | `job_id`, `stage`, `status`, optional `error`, and `data` for object references. The API consumer and the analysis job handler are tested with simulated deliveries and publication. |
 
 ## Storage and progress rules
@@ -266,11 +277,11 @@ The [transcription job handler](transcription_worker/jobs.py) reports `transcrib
 
 The [transcription consumer](transcription_worker/__main__.py) rejects malformed deliveries and allows three attempts for processing failures. Exhausted Deepgram failures include a reason such as request rejection with the HTTP status code, connection failure, or an invalid response. It acknowledges a delivery after RabbitMQ confirms its replacement or final event. An unconfirmed event at the attempt limit leaves the delivery unacknowledged for redelivery.
 
-Local verification passed 119 tests under `tests/` and the three standalone system tests. Prepared proposals verify whole-item rejection, chronological topic grouping, and the follow-up question limit across exchanges. The topic search test covers matching moments across two owned sessions and exclusion of pending sessions and other owners' data. The Compose recovery test verifies the lookup after restart as well as private artifact access and signed playback with a question rationale. The live checks used mock Deepgram and OpenAI providers.
+Local verification passed 123 tests under `tests/` and the three standalone system tests. Repeat submission tests cover concurrent dispatch, saved media and transcript reuse, and prompt and role changes. The Compose recovery test verifies reuse of a completed job and analysis-only reruns after restart, as well as topic search, private artifact access, and signed playback. The live checks used mock Deepgram and OpenAI providers.
 
 ### Manual topic search demo
 
-Start the stack with `USE_MOCK_DEEPGRAM=true USE_MOCK_LLM=true docker compose up --build -d`. In Requestly, submit two media sessions with different titles as the same owner, confirm the speaker roles for both, and wait for completion. Open one result to see its `topics` and moments. Send an authenticated `GET /sessions/topics/search` with `topic=Mock finding` in the query parameters. Both demo titles should appear with their moments. Open a moment's playback reference and request a signed link as in the media demo. Repeat the search with the second user's token and check that the first user's titles are absent. The second user's own matching sessions can appear.
+Start the stack with `USE_MOCK_DEEPGRAM=true USE_MOCK_LLM=true docker compose up --build -d`. In Requestly, submit two distinct media excerpts with different titles as the same owner, confirm the speaker roles for both, and wait for completion. Open one result to see its `topics` and moments. Send an authenticated `GET /sessions/topics/search` with `topic=Mock finding` in the query parameters. Both demo titles should appear with their moments. Open a moment's playback reference and request a signed link as in the media demo. Repeat the search with the second user's token and check that the first user's titles are absent. The second user's own matching sessions can appear.
 
 ### Session API trace privacy
 

@@ -74,3 +74,6 @@ class S3Storage:
     def get_json(self, key: str) -> Any:
         """Download and parse a JSON object from S3."""
         return json.loads(self.get_bytes(key).decode("utf-8"))
+
+    def delete_object(self, key: str) -> None:
+        self.client.delete_object(Bucket=self.bucket, Key=key)

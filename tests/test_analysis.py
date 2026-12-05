@@ -169,12 +169,14 @@ def test_configured_provider_sends_strict_schema_and_retries_truncated_output(tm
     monkeypatch.setenv("LLM_MODEL", "legacy-environment-model")
     with httpx.Client(transport=httpx.MockTransport(respond)) as http:
         monkeypatch.setattr(llm.httpx, "post", http.post)
-        result = analyze(JOB, TURNS)
+        result = analyze(JOB.model_copy(update={"analysis_prompt": "Focus on work."}), TURNS)
 
     assert result.findings == []
     first, second = requests
     assert first["model"] == ANALYSIS_LLM_MODEL
     assert first["store"] is False
+    assert first["messages"][-1] == {"role": "user", "content": "Focus the analysis on this request. Focus on work."}
+    assert second["messages"][:-1] == first["messages"]
     response_format = first["response_format"]
     assert response_format["type"] == "json_schema"
     definition = response_format["json_schema"]

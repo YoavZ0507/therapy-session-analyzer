@@ -2,9 +2,11 @@
 
 import json
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from io import BytesIO
 from queue import Empty, Queue
+from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 from urllib.parse import parse_qs, urlparse
@@ -107,7 +109,7 @@ def test_submission_logs_exclude_credentials_and_private_data(setup_api, caplog)
 
     assert post_sessions(client, [item]).json()[0]["stage"] == "queued_analysis"
     storage.put_json.side_effect = RuntimeError(f"{OWNER_TOKENS['reviewer-1']} {secret_turn} {private_url}")
-    failed = post_sessions(client, [item]).json()[0]
+    failed = post_sessions(client, [{**item, "excerpt_start_seconds": 221}]).json()[0]
 
     assert failed["error"] == "Could not store the session input. Please try again."
     assert "Failed to store input" in caplog.text
@@ -198,6 +200,115 @@ def test_single_clip_queues_without_cutting_times(setup_api):
     assert message.media_kind == "clip"
     assert message.start_seconds == 0
     assert message.duration_seconds is None
+
+
+def test_media_excerpt_matching_uses_file_cut_and_owner_and_prefers_ready_transcript(setup_api):
+    client, db_path, storage, publish = setup_api
+    uploaded = []
+    storage.upload_fileobj.side_effect = lambda file, _key: uploaded.append(file.read())
+
+    def submit(item, content=b"same media", headers=OWNER_HEADER):
+        response = post_sessions(
+            client, [item], (item["file_field"], ("test.mp4", content, "video/mp4")), headers=headers,
+        )
+        assert response.status_code == 202
+        result, = response.json()
+        return result
+
+    original = submit(MEDIA)
+    pending = submit({**MEDIA, "title": "Renamed", "file_field": "another-field"})
+    assert pending["excerpt_match"] == {"job_id": original["job_id"], "transcript_ready": False}
+    apply_job_event(db_path, JobEventMessage(
+        job_id=original["job_id"], stage=JobStage.WAITING_ROLE_CONFIRMATION, status=JobStatus.WAITING,
+        data={"transcript_key": "transcripts/ready.json"},
+    ))
+    repeated = submit({**MEDIA, "title": "Renamed again", "start_seconds": 120.0})
+    assert repeated["excerpt_match"] == {"job_id": original["job_id"], "transcript_ready": True}
+    assert "excerpt_match" not in submit({**MEDIA, "duration_seconds": 15})
+    assert "excerpt_match" not in submit(MEDIA, content=b"different media")
+    assert "excerpt_match" not in submit(MEDIA, headers=OTHER_OWNER_HEADER)
+    assert original["job_id"] == pending["job_id"] == repeated["job_id"]
+    assert uploaded == [b"same media"] * 2 + [b"different media", b"same media"]
+    assert publish.call_count == 4
+    stored_jobs = read_jobs(db_path)
+    assert stored_jobs[original["job_id"]]["excerpt_fingerprint"] == stored_jobs[repeated["job_id"]]["excerpt_fingerprint"]
+
+
+def test_uploaded_transcript_matching_uses_turns_and_source_without_roles(setup_api):
+    client, _, storage, publish = setup_api
+
+    def submit(item):
+        response = post_sessions(client, [item])
+        assert response.status_code == 202
+        result, = response.json()
+        return result
+
+    original = submit(TRANSCRIPT)
+    repeated = submit({
+        **TRANSCRIPT, "title": "Renamed transcript",
+        "role_map": {"Speaker 0": "client", "Speaker 1": "therapist"},
+    })
+    assert repeated["excerpt_match"] == {"job_id": original["job_id"], "transcript_ready": True}
+    assert repeated["job_id"] != original["job_id"]
+    assert publish.call_args.args[1].transcript_key == f"transcripts/{original['job_id']}.json"
+    storage.put_json.assert_called_once()
+    assert "excerpt_match" not in submit({**TRANSCRIPT, "excerpt_start_seconds": 221})
+    assert "excerpt_match" not in submit({**TRANSCRIPT, "youtube_url": "https://www.youtube.com/watch?v=other"})
+    changed_turn = {**TRANSCRIPT["turns"][1], "text": "Different client words."}
+    assert "excerpt_match" not in submit({**TRANSCRIPT, "turns": [TRANSCRIPT["turns"][0], changed_turn]})
+
+
+def test_reanalysis_reuses_media_transcript_and_audio_for_changed_settings(setup_api):
+    client, db_path, storage, publish = setup_api
+    attachment = ("recording", ("video.mp4", b"same media", "video/mp4"))
+    original, = post_sessions(client, [MEDIA], attachment).json()
+    job_id = original["job_id"]
+    apply_job_event(db_path, JobEventMessage(
+        job_id=job_id, stage=JobStage.WAITING_ROLE_CONFIRMATION, status=JobStatus.WAITING,
+        data={"transcript_key": "transcripts/ready.json", "audio_key": "audio/ready.wav"},
+    ))
+    storage.get_json.return_value = TRANSCRIPT["turns"]
+    roles = TRANSCRIPT["role_map"]
+    assert client.post(
+        f"/sessions/{job_id}/roles", json={"role_map": roles}, headers=OWNER_HEADER,
+    ).status_code == 202
+
+    same, = post_sessions(client, [MEDIA], attachment).json()
+    assert same["job_id"] == job_id
+    changed_prompt = {**MEDIA, "analysis_prompt": "Focus on changes in how the client talks about work."}
+    revised, = post_sessions(client, [changed_prompt], attachment).json()
+    assert revised["job_id"] != job_id and revised["stage"] == "queued_analysis"
+    changed_roles = {"Speaker 0": "client", "Speaker 1": "therapist"}
+    swapped, = post_sessions(client, [{**MEDIA, "role_map": changed_roles}], attachment).json()
+    assert swapped["job_id"] not in (job_id, revised["job_id"])
+    assert [call.args[0] for call in publish.call_args_list] == [
+        QUEUE_MEDIA_JOBS, QUEUE_ANALYSIS_JOBS, QUEUE_ANALYSIS_JOBS, QUEUE_ANALYSIS_JOBS,
+    ]
+    prompt_message, roles_message = [call.args[1] for call in publish.call_args_list[2:]]
+    assert prompt_message.analysis_prompt == changed_prompt["analysis_prompt"]
+    assert roles_message.role_map == changed_roles
+    for message in (prompt_message, roles_message):
+        assert (message.transcript_key, message.audio_key) == ("transcripts/ready.json", "audio/ready.wav")
+    storage.upload_fileobj.assert_called_once()
+
+
+def test_concurrent_identical_submissions_publish_only_once(setup_api):
+    client, db_path, storage, publish = setup_api
+    both_uploading = Barrier(2)
+    storage.put_json.side_effect = lambda *_args: both_uploading.wait(timeout=3)
+
+    def submit():
+        response = post_sessions(client, [TRANSCRIPT])
+        assert response.status_code == 202
+        return response.json()[0]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = [future.result(timeout=5) for future in (pool.submit(submit), pool.submit(submit))]
+
+    assert first["job_id"] == second["job_id"]
+    assert set(read_jobs(db_path)) == {first["job_id"]}
+    publish.assert_called_once()
+    storage.delete_object.assert_called_once()
 
 
 def test_single_transcript_infers_explicit_speaker_roles(setup_api):
@@ -313,7 +424,7 @@ def test_get_session_returns_publish_failure_reason(setup_api):
 def test_list_sessions_returns_only_the_owners_jobs(setup_api):
     client, _, _, _ = setup_api
     other_owner = OTHER_OWNER_HEADER
-    first = post_sessions(client, [TRANSCRIPT, {**TRANSCRIPT, "title": "Second excerpt"}])
+    first = post_sessions(client, [TRANSCRIPT, {**TRANSCRIPT, "title": "Second excerpt", "excerpt_start_seconds": 221}])
     empty_response = client.get("/sessions", headers=other_owner)
     second = post_sessions(client, [TRANSCRIPT], headers=other_owner)
     assert first.status_code == second.status_code == 202
@@ -332,7 +443,8 @@ def test_list_sessions_returns_only_the_owners_jobs(setup_api):
 def test_topic_search_returns_only_the_owners_completed_sessions_with_matching_moments(setup_api):
     client, db_path, storage, _ = setup_api
     own_sessions = post_sessions(client, [
-        {**TRANSCRIPT, "title": title} for title in ("First work session", "Second work session", "Pending session")
+        {**TRANSCRIPT, "title": title, "excerpt_start_seconds": 220 + index}
+        for index, title in enumerate(("First work session", "Second work session", "Pending session"))
     ]).json()
     other_session, = post_sessions(
         client, [{**TRANSCRIPT, "title": "Other owner's session"}], headers=OTHER_OWNER_HEADER,

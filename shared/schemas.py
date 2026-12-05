@@ -114,6 +114,7 @@ class AnalysisJobMessage(BaseModel):
     audio_key: Optional[str] = None
     youtube_url: Optional[str] = None
     excerpt_start_seconds: float = Field(default=0.0, ge=0.0)
+    analysis_prompt: str | None = None
 
 
 class JobEventMessage(BaseModel):
