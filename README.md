@@ -10,6 +10,8 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 
 **Milestone 5 is implemented and verified locally in mock provider mode.** New results include up to three evidence-backed questions with a rationale. The Session API reuses jobs or saved transcripts on repeat submission. Session owners can save verified quotes as bookmarks with private notes. The next task is demonstrating this flow in Requestly.
 
+**Milestone 6 is in progress.** The Session API and all three workers can export local OpenTelemetry spans. The next task is carrying trace context through RabbitMQ so the spans can be connected across services.
+
 | Step | Scope | Status |
 |---|---|---|
 | 0 | Choose three excerpts and record their metadata in [excerpts.json](data/excerpts.json). | Complete |
@@ -32,6 +34,10 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 | 17 | Reuse saved transcripts and analyses on repeat submission. | Implemented. Tests cover identical and concurrent requests, prompt and role changes, and reuse after restart. |
 | 18 | Save verified quotes as private bookmarks with optional notes. | Implemented. Tests cover owner-only access, note updates, deletion, restart recovery, and playback. |
 | 19 | Demonstrate the Milestone 5 workflow in Requestly. | Pending. |
+| 20 | Export local OpenTelemetry spans for worker processing. | Implemented. Local tests cover media preparation, transcription, analysis, quote clipping, and safe error status. |
+| 21 | Propagate trace context and link role confirmation to the original job. | Pending. |
+| 22 | Record analysis queue timing and verify the trace against job status. | Pending. |
+| 23 | Compare a local Python processing change with cProfile. | Pending. |
 
 ## Current capabilities
 
@@ -66,6 +72,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 - Process a transcription job, store its turns, and make them available for role confirmation through an injected event publisher.
 - Run `python -m transcription_worker` to consume `transcribe.jobs` with confirmed event publication and bounded retries.
 - Start all six containers from one script. The API uses a named SQLite volume and exposes port 8000 on the local machine.
+- Export local job processing spans from the Media, Transcription, and Analysis workers, including job ID, stage, timing, and failure status.
 - Continue accepting sessions and processing transcription while the Analysis Worker is stopped. The Compose recovery test checks the pending analysis message, completion under the original job ID, and retrieval of the transcript, result, and clip after `docker compose down` and startup.
 
 The automated API suite and standalone media-to-playback system test use real SQLite and mocked RabbitMQ and SeaweedFS connections. The system test invokes all four services and uses mock transcription, a mock LLM, and a simulated FFmpeg process.
@@ -284,7 +291,7 @@ The [transcription job handler](transcription_worker/jobs.py) reports `transcrib
 
 The [transcription consumer](transcription_worker/__main__.py) rejects malformed deliveries and allows three attempts for processing failures. Exhausted Deepgram failures include a reason such as request rejection with the HTTP status code, connection failure, or an invalid response. It acknowledges a delivery after RabbitMQ confirms its replacement or final event. An unconfirmed event at the attempt limit leaves the delivery unacknowledged for redelivery.
 
-Local verification passed 124 tests under `tests/` and the three standalone system tests. Repeat submission tests cover concurrent dispatch, saved media and transcript reuse, and prompt and role changes. Bookmark tests cover a verified quote, owner isolation, note updates, deletion, and playback after restart. The Compose recovery test also verifies job reuse, topic search, and signed playback. The live checks used mock Deepgram and OpenAI providers.
+Local verification passed 128 tests under `tests/` and the three standalone system tests. Worker trace tests cover safe exports for all four processing stages. The Compose recovery test checks the console span output from all three workers along with job reuse, bookmark persistence, topic search, and signed playback. The live checks used mock Deepgram and OpenAI providers.
 
 ### Manual topic search demo
 
@@ -298,7 +305,17 @@ The [request middleware](session_api/tracing.py) uses the OpenTelemetry SDK and 
 python -m pytest -q tests/test_trace_privacy.py
 ```
 
-For local console export, set `SESSION_TRACE_CONSOLE=true` in `.env` and run `docker compose up --build -d session-api`. The isolated recovery test enables console export and checks the API output before and after restart for playback spans and the absence of bearer tokens, transcript text, and the playback signature. This export covers the Session API and writes to its console. Worker tracing and export to an external backend remain separate work.
+For local API console export, set `SESSION_TRACE_CONSOLE=true` in `.env` and run `docker compose up --build -d session-api`. The isolated recovery test enables console export and checks API output before and after restart for playback spans and the absence of bearer tokens, transcript text, and the playback signature.
+
+### Local worker traces
+
+Set `WORKER_TRACE_CONSOLE=true` in `.env` and apply it with `docker compose up --build -d`. Run `docker compose logs media-worker transcription-worker analysis-worker` to inspect the spans. Each received job attempt records `job.id`, `job.stage`, and its processing duration under the worker's service name. Media preparation and quote clipping have separate stage names. Failures set the span status to error, including failures the worker reports through a job event. Spans carry no exception messages, request payloads, transcript text, or private links.
+
+```bash
+python -m pytest -q tests/test_worker_tracing.py tests/test_trace_privacy.py
+```
+
+The worker spans are currently local roots. Trace context propagation and external export remain separate work.
 
 Run the local automated suite from the project root:
 

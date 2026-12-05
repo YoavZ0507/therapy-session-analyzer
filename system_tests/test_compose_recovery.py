@@ -39,6 +39,7 @@ def compose(tmp_path):
         "S3_ACCESS_KEY": "admin",
         "S3_SECRET_KEY": "secret",
         "S3_BUCKET": "therapy-recovery",
+        "WORKER_TRACE_CONSOLE": "true",
     }
 
     def run(*args, timeout=120):
@@ -159,6 +160,19 @@ def test_compose_recovers_same_job_after_worker_and_stack_restart(compose):
             assert client.get(private_path, headers=OTHER_HEADERS).status_code == 404
 
     api_logs_before_restart = compose("logs", "--no-color", "session-api").decode()
+    signature = httpx.URL(signed_url).params["ticket"].rsplit(".", 1)[1]
+    for service, stages in (
+        ("media-worker", ("processing_media", "clipping_quotes")),
+        ("transcription-worker", ("transcribing",)),
+        ("analysis-worker", ("analyzing",)),
+    ):
+        worker_logs = compose("logs", "--no-color", service).decode()
+        assert f'"service.name": "{service}"' in worker_logs
+        assert f'"job.id": "{job_id}"' in worker_logs
+        for stage in stages:
+            assert f'"job.stage": "{stage}"' in worker_logs
+        for private_value in ("recovery-owner-token", quote["text"], signature, note):
+            assert private_value not in worker_logs
     compose("down")
     compose("up", "--build", "-d", timeout=600)
     api_url = wait_for_api(compose)
@@ -201,7 +215,6 @@ def test_compose_recovers_same_job_after_worker_and_stack_restart(compose):
     assert httpx.get(f"{api_url}{signed_path}", trust_env=False).raise_for_status().content == clip.content
 
     api_logs_after_restart = compose("logs", "--no-color", "session-api").decode()
-    signature = httpx.URL(signed_url).params["ticket"].rsplit(".", 1)[1]
     for api_logs in (api_logs_before_restart, api_logs_after_restart):
         assert "Application startup complete" in api_logs
         assert '"http.route": "/sessions/{job_id}/quotes/{quote_id}/play"' in api_logs

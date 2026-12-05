@@ -1,17 +1,18 @@
 """Run the Media Worker consumer for preparation and quote clipping."""
 
 import logging
-from functools import partial
 from pathlib import Path
 from typing import Literal
 
 from botocore.exceptions import BotoCoreError, ClientError
 from dotenv import load_dotenv
+from opentelemetry.sdk.trace.export import SpanExporter
 from pydantic import BaseModel, model_validator
 
 from shared.mq import consume_queue, publish_message
 from shared.s3 import S3Storage
 from shared.schemas import QUEUE_JOB_EVENTS, QUEUE_MEDIA_JOBS, JobEventMessage, JobStage, JobStatus, MediaJobMessage
+from shared.tracing import mark_worker_failure, worker_job_span, worker_tracer
 
 from .ffmpeg import FFmpeg, FFmpegError
 from .jobs import process_media_job
@@ -35,6 +36,7 @@ class MediaPublicationError(RuntimeError):
 
 
 def _publish_confirmed(queue_name: str, message: BaseModel) -> None:
+    mark_worker_failure(message)
     try:
         publish_message(queue_name, message, confirm_delivery=True)
     except Exception as exc:
@@ -82,16 +84,19 @@ def _handle_delivery(job: QueuedMediaJobMessage, storage: S3Storage, ffmpeg: FFm
         )
 
 
-def main() -> None:
+def main(*, trace_exporter: SpanExporter | None = None) -> None:
     load_dotenv(PROJECT_ENV_FILE)
-    handler = partial(_handle_delivery, storage=S3Storage(), ffmpeg=FFmpeg())
-    consume_queue(
-        QUEUE_MEDIA_JOBS,
-        QueuedMediaJobMessage,
-        handler,
-        max_retries=MAX_ATTEMPTS,
-        on_permanent_failure=_report_exhausted,
-    )
+    storage, ffmpeg = S3Storage(), FFmpeg()
+    with worker_tracer("media-worker", trace_exporter) as tracer:
+        def handler(job: QueuedMediaJobMessage) -> None:
+            stage = JobStage.CLIPPING_QUOTES if job.action == "clip_quotes" else JobStage.PROCESSING_MEDIA
+            with worker_job_span(tracer, job.job_id, stage):
+                _handle_delivery(job, storage, ffmpeg)
+
+        consume_queue(
+            QUEUE_MEDIA_JOBS, QueuedMediaJobMessage, handler,
+            max_retries=MAX_ATTEMPTS, on_permanent_failure=_report_exhausted,
+        )
 
 
 if __name__ == "__main__":

@@ -1,15 +1,16 @@
 """Run the Analysis Worker as a RabbitMQ consumer."""
 
 import logging
-from functools import partial
 
 from botocore.exceptions import BotoCoreError, ClientError
 from dotenv import load_dotenv
+from opentelemetry.sdk.trace.export import SpanExporter
 from pydantic import BaseModel
 
 from shared.mq import consume_queue, publish_message
 from shared.s3 import S3Storage
 from shared.schemas import QUEUE_ANALYSIS_JOBS, QUEUE_JOB_EVENTS, AnalysisJobMessage, JobEventMessage, JobStage, JobStatus
+from shared.tracing import mark_worker_failure, worker_job_span, worker_tracer
 
 from .jobs import process_analysis_job
 from .llm import PROJECT_ENV_FILE, ModelResponseError, create_analysis_model
@@ -22,6 +23,7 @@ class EventPublicationError(RuntimeError):
 
 
 def _publish_event(queue_name: str, message: BaseModel) -> None:
+    mark_worker_failure(message)
     try:
         publish_message(queue_name, message, confirm_delivery=True)
     except Exception as exc:
@@ -51,18 +53,19 @@ def _report_exhausted(job: AnalysisJobMessage | None, _body: bytes, error: Excep
     )
 
 
-def main() -> None:
+def main(*, trace_exporter: SpanExporter | None = None) -> None:
     load_dotenv(PROJECT_ENV_FILE)
     storage = S3Storage()
     model = create_analysis_model()
-    handler = partial(process_analysis_job, storage=storage, publish=_publish_event, model=model)
-    consume_queue(
-        QUEUE_ANALYSIS_JOBS,
-        AnalysisJobMessage,
-        handler,
-        max_retries=MAX_ATTEMPTS,
-        on_permanent_failure=_report_exhausted,
-    )
+    with worker_tracer("analysis-worker", trace_exporter) as tracer:
+        def handler(job: AnalysisJobMessage) -> None:
+            with worker_job_span(tracer, job.job_id, JobStage.ANALYZING):
+                process_analysis_job(job, storage=storage, publish=_publish_event, model=model)
+
+        consume_queue(
+            QUEUE_ANALYSIS_JOBS, AnalysisJobMessage, handler,
+            max_retries=MAX_ATTEMPTS, on_permanent_failure=_report_exhausted,
+        )
 
 
 if __name__ == "__main__":

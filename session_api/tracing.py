@@ -1,26 +1,19 @@
 """Record request timing and status using only server-defined HTTP attributes."""
 
-import os
-
 from fastapi.routing import APIRoute
 from opentelemetry.context import Context
-from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import ConsoleSpanExporter, SimpleSpanProcessor, SpanExporter
+from opentelemetry.sdk.trace.export import SpanExporter
 from opentelemetry.trace import SpanKind, StatusCode
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from shared.tracing import create_tracer_provider
 
 HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH"})
 
 
 def create_request_tracer_provider(exporter: SpanExporter | None) -> TracerProvider | None:
-    if exporter is None:
-        if os.getenv("SESSION_TRACE_CONSOLE", "false").strip().lower() != "true":
-            return None
-        exporter = ConsoleSpanExporter()
-    provider = TracerProvider(resource=Resource({"service.name": "session-api"}), shutdown_on_exit=False)
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    return provider
+    return create_tracer_provider("session-api", "SESSION_TRACE_CONSOLE", exporter)
 
 
 class RequestTracingMiddleware:

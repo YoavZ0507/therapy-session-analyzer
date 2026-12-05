@@ -2,15 +2,16 @@
 
 import logging
 import os
-from functools import partial
 from pathlib import Path
 
 from botocore.exceptions import BotoCoreError, ClientError
 from dotenv import load_dotenv
+from opentelemetry.sdk.trace.export import SpanExporter
 
 from shared.mq import consume_queue, publish_message
 from shared.s3 import S3Storage
 from shared.schemas import QUEUE_JOB_EVENTS, QUEUE_TRANSCRIBE_JOBS, JobEventMessage, JobStage, JobStatus, TranscribeJobMessage
+from shared.tracing import mark_worker_failure, worker_job_span, worker_tracer
 
 from .jobs import process_transcription_job
 from .transcriber import DeepgramTranscriber, MockTranscriber, Transcriber, TranscriptionProviderError
@@ -24,6 +25,7 @@ class TranscriptionPublicationError(RuntimeError):
 
 
 def _publish_event(queue_name: str, event: JobEventMessage) -> None:
+    mark_worker_failure(event)
     try:
         publish_message(queue_name, event, confirm_delivery=True)
     except Exception as exc:
@@ -63,19 +65,19 @@ def create_transcriber() -> Transcriber:
     return DeepgramTranscriber(api_key)
 
 
-def main() -> None:
+def main(*, trace_exporter: SpanExporter | None = None) -> None:
     load_dotenv(PROJECT_ENV_FILE)
     transcriber = create_transcriber()
-    handler = partial(
-        process_transcription_job, storage=S3Storage(), publish=_publish_event, transcriber=transcriber,
-    )
-    consume_queue(
-        QUEUE_TRANSCRIBE_JOBS,
-        TranscribeJobMessage,
-        handler,
-        max_retries=MAX_ATTEMPTS,
-        on_permanent_failure=_report_exhausted,
-    )
+    storage = S3Storage()
+    with worker_tracer("transcription-worker", trace_exporter) as tracer:
+        def handler(job: TranscribeJobMessage) -> None:
+            with worker_job_span(tracer, job.job_id, JobStage.TRANSCRIBING):
+                process_transcription_job(job, storage=storage, publish=_publish_event, transcriber=transcriber)
+
+        consume_queue(
+            QUEUE_TRANSCRIBE_JOBS, TranscribeJobMessage, handler,
+            max_retries=MAX_ATTEMPTS, on_permanent_failure=_report_exhausted,
+        )
 
 
 if __name__ == "__main__":
