@@ -8,7 +8,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 
 **Milestone 4 is in progress.** The Analysis Worker verifies and groups moments by topic, and the Session API can find them across an authenticated user's completed sessions. The next task is demonstrating the two-session search and playback in Requestly.
 
-**Milestone 5 is in progress.** New results include up to three evidence-backed questions with a rationale. The Session API reuses an existing job for the same owner, excerpt, and analysis settings. When the settings change, it can run a new analysis using the saved transcript. The next implementation task is adding a session review feature.
+**Milestone 5 is implemented and verified locally in mock provider mode.** New results include up to three evidence-backed questions with a rationale. The Session API reuses jobs or saved transcripts on repeat submission. Session owners can save verified quotes as bookmarks with private notes. The next task is demonstrating this flow in Requestly.
 
 | Step | Scope | Status |
 |---|---|---|
@@ -30,7 +30,8 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 | 15 | Generate up to three next-session questions with rationales and verified evidence. | Implemented. Local tests cover the session-wide limit, deduplication, invalid citations, insufficient evidence, and playback. |
 | 16 | Identify repeat submissions by owner and excerpt. | Implemented. Tests cover media content and cut parameters, transcript provenance, a ready transcript, and owner isolation. |
 | 17 | Reuse saved transcripts and analyses on repeat submission. | Implemented. Tests cover identical and concurrent requests, prompt and role changes, and reuse after restart. |
-| 18 | Add a session review feature and verify the complete Milestone 5 workflow. | Pending. |
+| 18 | Save verified quotes as private bookmarks with optional notes. | Implemented. Tests cover owner-only access, note updates, deletion, restart recovery, and playback. |
+| 19 | Demonstrate the Milestone 5 workflow in Requestly. | Pending. |
 
 ## Current capabilities
 
@@ -46,6 +47,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 - Review a session's verified moments grouped by topic, with each moment's feeling, evidence, and playback reference.
 - Search completed sessions by topic and return matching moments with their session titles and playback references.
 - Suggest up to three questions for the next meeting, with short rationales and playable client evidence when available. Report when there is too little evidence to suggest a specific question.
+- Save verified quotes as bookmarks with optional private notes and open their playback references later.
 - Verify every proposed item's references against unique client turns from the session transcript. Return rejection reasons for invalid items alongside verified findings and questions.
 - Send overlapping transcript exchanges to the analysis model. Store separate findings for distinct feelings about the same topic, with evidence taken from the original transcript.
 - Run analysis locally with the mock model and attach timestamped YouTube playback links for transcript submissions.
@@ -157,6 +159,9 @@ The API derives the caller's owner ID from `Authorization: Bearer <token>` on al
 | `GET /sessions/{job_id}` | Returns the title, source type, stage, status, and failure reason when present. |
 | `GET /sessions/{job_id}/transcript` | Returns a JSON array of `Turn` objects when the transcript is available. |
 | `GET /sessions/{job_id}/result` | Returns the stored analysis JSON once the job is completed. Newly generated results include chronological moments grouped under `topics`. |
+| `GET /sessions/{job_id}/bookmarks` | Lists the authenticated owner's bookmarks for a completed session in creation order. Each entry contains `job_id`, `turn_id`, optional `note`, and the verified `quote`. |
+| `PUT /sessions/{job_id}/bookmarks/{turn_id}` | Saves or updates a bookmark for a turn cited in a verified finding or question. Accepts a JSON object with optional `note` of up to 1,000 characters and returns the saved bookmark. |
+| `DELETE /sessions/{job_id}/bookmarks/{turn_id}` | Removes the bookmark in an owned, completed session. Returns `204`, including when the bookmark was already absent. |
 | `GET /sessions/{job_id}/quotes/{quote_id}` | Returns the authenticated owner's stored quote clip as `audio/wav`. |
 | `POST /sessions/{job_id}/quotes/{quote_id}/link` | Checks ownership and clip readiness, then returns `url` and `expires_at` (UTC). The response is private and non-cacheable. |
 | `GET /sessions/{job_id}/quotes/{quote_id}/play?ticket=…` | Verifies the signed link and returns the stored `audio/wav`. A missing, expired, or altered ticket returns `403`. |
@@ -189,6 +194,8 @@ Set `CLIP_LINK_SIGNING_KEY` to a separate random value of at least 32 bytes in t
 In an analysis result, find an `audio_clip` entry under a finding or follow-up question's `evidence`. Use the owner's bearer token to send a `POST` to its `playback.url` with `/link` appended. Open the returned `url` to play the existing WAV cut for that client turn. Anyone with the URL can play that clip until `expires_at`, so keep it private. For transcript-only sessions, open the timestamped YouTube URL from the result.
 
 ### Session request details
+
+For bookmarks, use the `turn_id` from the selected item's evidence. Each session stores a single bookmark per turn. Saving with an empty JSON object clears any previous note. SQLite stores the turn ID and note with the session ID. The API reads the quote and its playback reference from the verified result. For stored media, use the bookmark's `quote.playback.url` to request a fresh signed link. Saving an uncited turn returns `404`, and a session without a completed result returns `409`. Bookmark reads and writes are marked private and non-cacheable.
 
 For media, the Session API fingerprints the uploaded bytes, the full or pre-cut mode, and the cut parameters. For transcript submissions it fingerprints the submitted turns, YouTube URL, and excerpt start time. Titles, upload names, multipart field names, and speaker-role assignments are independent of excerpt identity. SQLite stores the fingerprint next to the job and looks up matches by owner and fingerprint.
 
@@ -277,7 +284,7 @@ The [transcription job handler](transcription_worker/jobs.py) reports `transcrib
 
 The [transcription consumer](transcription_worker/__main__.py) rejects malformed deliveries and allows three attempts for processing failures. Exhausted Deepgram failures include a reason such as request rejection with the HTTP status code, connection failure, or an invalid response. It acknowledges a delivery after RabbitMQ confirms its replacement or final event. An unconfirmed event at the attempt limit leaves the delivery unacknowledged for redelivery.
 
-Local verification passed 123 tests under `tests/` and the three standalone system tests. Repeat submission tests cover concurrent dispatch, saved media and transcript reuse, and prompt and role changes. The Compose recovery test verifies reuse of a completed job and analysis-only reruns after restart, as well as topic search, private artifact access, and signed playback. The live checks used mock Deepgram and OpenAI providers.
+Local verification passed 124 tests under `tests/` and the three standalone system tests. Repeat submission tests cover concurrent dispatch, saved media and transcript reuse, and prompt and role changes. Bookmark tests cover a verified quote, owner isolation, note updates, deletion, and playback after restart. The Compose recovery test also verifies job reuse, topic search, and signed playback. The live checks used mock Deepgram and OpenAI providers.
 
 ### Manual topic search demo
 

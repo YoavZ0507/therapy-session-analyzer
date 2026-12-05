@@ -909,6 +909,52 @@ def test_media_submission_through_result_with_simulated_workers(tmp_path, monkey
     consumer_channel.consume.assert_called_once_with(QUEUE_JOB_EVENTS, auto_ack=False, inactivity_timeout=0.5)
 
 
+def test_owner_can_save_update_list_and_remove_only_verified_bookmarks(setup_api, caplog):
+    client, db_path, storage, _ = setup_api
+    caplog.set_level("INFO")
+    session, = post_sessions(client, [{
+        **TRANSCRIPT, "turns": [TRANSCRIPT["turns"][0], {**TRANSCRIPT["turns"][1], "id": "client/turn"}],
+    }]).json()
+    job_id = session["job_id"]
+    root = f"/sessions/{job_id}/bookmarks"
+    path = f"{root}/client%2Fturn"
+    assert client.put(path, headers=OWNER_HEADER, json={}).status_code == 409
+
+    quote = {
+        "turn_id": "client/turn", "text": "I felt good.", "speaker": "Speaker 1", "start_time": 2, "end_time": 4,
+        "playback": {"type": "youtube", "url": "https://www.youtube.com/watch?v=7LD8iC4NqXM&t=222s"},
+    }
+    storage.get_json.return_value = {
+        "job_id": job_id,
+        "findings": [{"id": "f1", "kind": "happiness", "topic": "work", "summary": "Work", "evidence": [quote]}],
+        "follow_up_questions": [{"id": "q1", "question": "What helped?", "evidence": [quote]}],
+    }
+    apply_job_event(db_path, JobEventMessage(
+        job_id=job_id, stage=JobStage.COMPLETED, status=JobStatus.FINISHED,
+        data={"result_key": f"results/{job_id}.json"},
+    ))
+    storage.get_json.reset_mock()
+    assert client.get(root, headers=OWNER_HEADER).json() == []
+    assert client.get(root, headers=OTHER_OWNER_HEADER).status_code == 404
+    assert client.put(path, headers=OTHER_OWNER_HEADER, json={"note": "other"}).status_code == 404
+    assert client.delete(path, headers=OTHER_OWNER_HEADER).status_code == 404
+    storage.get_json.assert_not_called()
+
+    assert client.put(f"{root}/unverified-turn", headers=OWNER_HEADER, json={}).status_code == 404
+    assert client.put(path, headers=OWNER_HEADER, json={}).status_code == 200
+    note = "Private bookmark note"
+    updated = client.put(path, headers=OWNER_HEADER, json={"note": note})
+    assert updated.status_code == 200
+    assert updated.headers["cache-control"] == "private, no-store"
+    assert updated.json() == {"job_id": job_id, "turn_id": quote["turn_id"], "note": note, "quote": quote}
+    assert client.get(root, headers=OWNER_HEADER).json() == [updated.json()]
+    assert note not in caplog.text
+    assert client.delete(path, headers=OWNER_HEADER).status_code == 204
+    assert client.delete(path, headers=OWNER_HEADER).status_code == 204
+    assert client.get(root, headers=OWNER_HEADER).json() == []
+    assert client.get(f"/sessions/{job_id}/result", headers=OWNER_HEADER).json()["findings"][0]["evidence"] == [quote]
+
+
 def test_transcript_submission_through_analysis_worker_to_api_result(tmp_path, monkeypatch):
     worker_connection = MagicMock()
     analysis_channel = worker_connection.__enter__.return_value.channel.return_value

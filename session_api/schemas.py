@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, HttpUrl, StringConstraints, TypeAdapter, model_validator
 
-from shared.analysis_results import Finding
+from shared.analysis_results import Finding, VerifiedQuote
 from shared.schemas import JobStage, JobStatus, MediaKind, SourceType, Turn
 
 NonEmptyText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -93,6 +93,17 @@ class SessionStatus(BaseModel):
 class QuoteClipLink(BaseModel):
     url: str
     expires_at: datetime
+
+
+class BookmarkUpdate(BaseModel):
+    note: str | None = Field(default=None, max_length=1000)
+
+
+class Bookmark(BaseModel):
+    job_id: str
+    turn_id: str
+    note: str | None = None
+    quote: VerifiedQuote
 
 
 class TopicSearchMatch(BaseModel):

@@ -140,6 +140,13 @@ def test_compose_recovers_same_job_after_worker_and_stack_restart(compose):
         assert quote["text"] == transcript[1]["text"]
         playback = quote["playback"]
         assert playback["type"] == "audio_clip"
+        bookmarks_path = f"{session_url}/bookmarks"
+        note = "Private recovery bookmark note"
+        bookmark = client.put(
+            f"{bookmarks_path}/{quote['turn_id']}", json={"note": note},
+        ).raise_for_status().json()
+        assert bookmark == {"job_id": job_id, "turn_id": quote["turn_id"], "note": note, "quote": quote}
+        assert client.get(bookmarks_path, headers=OTHER_HEADERS).status_code == 404
         link_path = f"{playback['url']}/link"
         assert client.post(link_path, headers=OTHER_HEADERS).status_code == 404
         signed_url = client.post(link_path).raise_for_status().json()["url"]
@@ -160,6 +167,12 @@ def test_compose_recovers_same_job_after_worker_and_stack_restart(compose):
         assert client.get(f"{session_url}/transcript").raise_for_status().json() == transcript
         assert client.get(f"{session_url}/result").raise_for_status().json() == result
         assert client.get(playback["url"]).raise_for_status().content == clip.content
+        saved_bookmark, = client.get(bookmarks_path).raise_for_status().json()
+        assert saved_bookmark == bookmark
+        bookmark_link = client.post(
+            f"{saved_bookmark['quote']['playback']['url']}/link",
+        ).raise_for_status().json()["url"]
+        assert httpx.get(bookmark_link, trust_env=False).raise_for_status().content == clip.content
         topic_path = "/sessions/topics/search"
         matches = client.get(topic_path, params={"topic": " MOCK  finding "}).raise_for_status().json()
         assert matches == [{
@@ -192,5 +205,5 @@ def test_compose_recovers_same_job_after_worker_and_stack_restart(compose):
     for api_logs in (api_logs_before_restart, api_logs_after_restart):
         assert "Application startup complete" in api_logs
         assert '"http.route": "/sessions/{job_id}/quotes/{quote_id}/play"' in api_logs
-        for private_value in ("recovery-owner-token", "recovery-other-token", quote["text"], signature):
+        for private_value in ("recovery-owner-token", "recovery-other-token", quote["text"], signature, note):
             assert private_value not in api_logs

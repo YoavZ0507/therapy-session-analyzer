@@ -65,6 +65,14 @@ def initialize(path: Path) -> None:
             if name not in columns:
                 connection.execute(f"ALTER TABLE jobs ADD COLUMN {name} {definition}")
         connection.execute("CREATE INDEX IF NOT EXISTS jobs_owner_excerpt ON jobs (owner_id, excerpt_fingerprint)")
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS bookmarks (
+                job_id TEXT NOT NULL REFERENCES jobs(job_id),
+                turn_id TEXT NOT NULL,
+                note TEXT,
+                PRIMARY KEY (job_id, turn_id)
+            )
+        """)
 
 
 def insert_job(
@@ -263,6 +271,45 @@ def get_artifact_references(path: Path, owner_id: str, job_id: str) -> sqlite3.R
             "SELECT stage, transcript_key, result_key, quote_clips FROM jobs WHERE owner_id = ? AND job_id = ?",
             (owner_id, job_id),
         ).fetchone()
+
+
+def list_bookmarks(path: Path, owner_id: str, job_id: str) -> list[sqlite3.Row]:
+    with closing(sqlite3.connect(path)) as connection:
+        connection.row_factory = sqlite3.Row
+        return connection.execute(
+            """
+            SELECT bookmarks.turn_id, bookmarks.note
+            FROM bookmarks JOIN jobs USING (job_id)
+            WHERE jobs.owner_id = ? AND jobs.job_id = ?
+            ORDER BY bookmarks.rowid
+            """,
+            (owner_id, job_id),
+        ).fetchall()
+
+
+def save_bookmark(path: Path, owner_id: str, job_id: str, turn_id: str, note: str | None) -> bool:
+    with closing(sqlite3.connect(path)) as connection, connection:
+        cursor = connection.execute(
+            """
+            INSERT INTO bookmarks (job_id, turn_id, note)
+            SELECT job_id, ?, ? FROM jobs WHERE owner_id = ? AND job_id = ?
+            ON CONFLICT (job_id, turn_id) DO UPDATE SET note = excluded.note
+            """,
+            (turn_id, note, owner_id, job_id),
+        )
+        return cursor.rowcount == 1
+
+
+def delete_bookmark(path: Path, owner_id: str, job_id: str, turn_id: str) -> None:
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute(
+            """
+            DELETE FROM bookmarks
+            WHERE job_id = ? AND turn_id = ?
+              AND EXISTS (SELECT 1 FROM jobs WHERE jobs.job_id = bookmarks.job_id AND jobs.owner_id = ?)
+            """,
+            (job_id, turn_id, owner_id),
+        )
 
 
 def get_role_confirmation_job(path: Path, owner_id: str, job_id: str) -> sqlite3.Row | None:

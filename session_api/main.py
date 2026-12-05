@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import sqlite3
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -17,7 +18,7 @@ from opentelemetry.sdk.trace.export import SpanExporter
 from pydantic import JsonValue, TypeAdapter
 from starlette.concurrency import run_in_threadpool
 
-from shared.analysis_results import AnalysisResult, group_topics, normalize_topic
+from shared.analysis_results import AnalysisResult, VerifiedQuote, group_topics, normalize_topic
 from shared.mq import publish_message
 from shared.s3 import S3Storage
 from shared.schemas import JobStage, Turn
@@ -27,7 +28,16 @@ from .auth import OwnerId, load_owner_token_hashes
 from .clip_links import issue_clip_ticket, load_clip_signing_key, verify_clip_ticket
 from .events_consumer import consume_job_events
 from .roles import confirm_roles
-from .schemas import QuoteClipLink, RoleConfirmation, SessionStatus, SubmissionResult, TopicSearchMatch, transcript_adapter
+from .schemas import (
+    Bookmark,
+    BookmarkUpdate,
+    QuoteClipLink,
+    RoleConfirmation,
+    SessionStatus,
+    SubmissionResult,
+    TopicSearchMatch,
+    transcript_adapter,
+)
 from .submission import Publisher, submit_sessions
 from .tracing import RequestTracingMiddleware, create_request_tracer_provider
 
@@ -157,28 +167,72 @@ def create_app(
             logger.warning("Could not read transcript for job %s (%s)", job_id, type(exc).__name__)
             raise HTTPException(502, "Could not retrieve the stored transcript.") from exc
 
-    @app.get("/sessions/{job_id}/result")
-    def get_result(job_id: str, owner_id: OwnerId) -> dict[str, JsonValue]:
-        reference = db.get_artifact_references(db_path, owner_id, job_id)
-        if reference is None:
-            raise HTTPException(404, "Session not found.")
-        result_key = reference["result_key"]
-        if reference["stage"] != JobStage.COMPLETED or result_key is None:
-            raise HTTPException(409, "Analysis result is not available.")
-
-        try:
-            result = storage_factory().get_json(result_key)
-            return result_adapter.validate_python(result)
-        except (BotoCoreError, ClientError, OSError, ValueError) as exc:
-            logger.warning("Could not read analysis result for job %s (%s)", job_id, type(exc).__name__)
-            raise HTTPException(502, "Could not retrieve the stored analysis result.") from exc
-
-    def quote_clip_key(job_id: str, quote_id: str, owner_id: str) -> str:
+    def completed_references(job_id: str, owner_id: str) -> sqlite3.Row:
         reference = db.get_artifact_references(db_path, owner_id, job_id)
         if reference is None:
             raise HTTPException(404, "Session not found.")
         if reference["stage"] != JobStage.COMPLETED or reference["result_key"] is None:
             raise HTTPException(409, "Analysis result is not available.")
+        return reference
+
+    @app.get("/sessions/{job_id}/result")
+    def get_result(job_id: str, owner_id: OwnerId) -> dict[str, JsonValue]:
+        reference = completed_references(job_id, owner_id)
+        try:
+            result = storage_factory().get_json(reference["result_key"])
+            return result_adapter.validate_python(result)
+        except (BotoCoreError, ClientError, OSError, ValueError) as exc:
+            logger.warning("Could not read analysis result for job %s (%s)", job_id, type(exc).__name__)
+            raise HTTPException(502, "Could not retrieve the stored analysis result.") from exc
+
+    def verified_quotes(job_id: str, result_key: str) -> dict[str, VerifiedQuote]:
+        try:
+            result = AnalysisResult.model_validate(storage_factory().get_json(result_key))
+            if result.job_id != job_id:
+                raise ValueError("Stored result does not match its job.")
+        except (BotoCoreError, ClientError, OSError, ValueError) as exc:
+            logger.warning("Could not read bookmark evidence for job %s (%s)", job_id, type(exc).__name__)
+            raise HTTPException(502, "Could not retrieve the stored analysis result.") from exc
+        quotes: dict[str, VerifiedQuote] = {}
+        for item in [*result.findings, *result.follow_up_questions]:
+            for evidence in item.evidence:
+                quotes.setdefault(evidence.turn_id, evidence)
+        return quotes
+
+    @app.get("/sessions/{job_id}/bookmarks", response_model_exclude_none=True)
+    def list_session_bookmarks(job_id: str, owner_id: OwnerId, response: Response) -> list[Bookmark]:
+        reference = completed_references(job_id, owner_id)
+        rows = db.list_bookmarks(db_path, owner_id, job_id)
+        response.headers["Cache-Control"] = "private, no-store"
+        if not rows:
+            return []
+        quotes = verified_quotes(job_id, reference["result_key"])
+        return [
+            Bookmark(job_id=job_id, turn_id=row["turn_id"], note=row["note"], quote=quote)
+            for row in rows if (quote := quotes.get(row["turn_id"])) is not None
+        ]
+
+    @app.put("/sessions/{job_id}/bookmarks/{turn_id:path}", response_model_exclude_none=True)
+    def put_session_bookmark(
+        job_id: str, turn_id: str, update: BookmarkUpdate, owner_id: OwnerId, response: Response,
+    ) -> Bookmark:
+        reference = completed_references(job_id, owner_id)
+        quote = verified_quotes(job_id, reference["result_key"]).get(turn_id)
+        if quote is None:
+            raise HTTPException(404, "Verified quote not found.")
+        if not db.save_bookmark(db_path, owner_id, job_id, turn_id, update.note):
+            raise HTTPException(404, "Session not found.")
+        response.headers["Cache-Control"] = "private, no-store"
+        return Bookmark(job_id=job_id, turn_id=turn_id, note=update.note, quote=quote)
+
+    @app.delete("/sessions/{job_id}/bookmarks/{turn_id:path}", status_code=204)
+    def delete_session_bookmark(job_id: str, turn_id: str, owner_id: OwnerId) -> Response:
+        completed_references(job_id, owner_id)
+        db.delete_bookmark(db_path, owner_id, job_id, turn_id)
+        return Response(status_code=204)
+
+    def quote_clip_key(job_id: str, quote_id: str, owner_id: str) -> str:
+        reference = completed_references(job_id, owner_id)
         clips = json.loads(reference["quote_clips"] or "{}")
         clip_key = clips.get(quote_id)
         if clip_key is None:
