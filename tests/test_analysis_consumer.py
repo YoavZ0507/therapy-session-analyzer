@@ -3,8 +3,10 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call
 
+import pika
 import pytest
 from botocore.exceptions import ClientError
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from analysis_worker import __main__ as worker
 from analysis_worker.jobs import process_analysis_job
@@ -102,6 +104,52 @@ def test_transient_handler_failure_is_republished_with_confirmation_before_ack(s
     retry_publish.assert_called_once_with(QUEUE_ANALYSIS_JOBS, JOB, headers={"x-retries": 1}, confirm_delivery=True)
     assert channel.basic_ack.call_args_list == [call(delivery_tag=1), call(delivery_tag=2)]
     connection.__exit__.assert_called_once()
+
+
+def test_analysis_spans_measure_each_attempt_from_its_own_publication(setup_worker, monkeypatch):
+    connection, channel, _, _, handler, _ = setup_worker
+    publisher = connection.channel.return_value
+    exporter = InMemorySpanExporter()
+    first_enqueue = 1_800_000_000_000
+    clock = Mock(return_value=first_enqueue)
+    monkeypatch.setattr(mq, "_unix_time_ms", clock)
+
+    def fail_first_attempt(*_args, **_kwargs):
+        clock.return_value = first_enqueue + 200
+        raise ConnectionError("Retry after processing")
+
+    def deliver(tag, properties, body):
+        # Use the same AMQP integer decoding as a real delivery, including 64-bit timestamps.
+        decoded = pika.BasicProperties().decode(b"".join(properties.encode()))
+        callback = channel.basic_consume.call_args.kwargs["on_message_callback"]
+        callback(channel, SimpleNamespace(delivery_tag=tag), decoded, body)
+
+    def deliver_messages():
+        mq.publish_message(QUEUE_ANALYSIS_JOBS, JOB, confirm_delivery=True)
+        first = publisher.basic_publish.call_args.kwargs
+        assert first["properties"].headers == {"x-enqueued-at-ms": first_enqueue}
+        clock.return_value = first_enqueue + 40
+        handler.side_effect = fail_first_attempt
+        deliver(1, first["properties"], first["body"])
+
+        retry = publisher.basic_publish.call_args.kwargs
+        assert retry["properties"].headers == {"x-retries": 1, "x-enqueued-at-ms": first_enqueue + 200}
+        assert retry["mandatory"]
+        clock.return_value = first_enqueue + 209
+        handler.side_effect = None
+        deliver(2, retry["properties"], retry["body"])
+
+        for tag, timestamp in enumerate((None, "invalid", True, -1, first_enqueue + 210, first_enqueue + 209), 3):
+            headers = {} if timestamp is None else {"x-enqueued-at-ms": timestamp}
+            deliver(tag, pika.BasicProperties(headers=headers), first["body"])
+
+    channel.start_consuming.side_effect = deliver_messages
+    worker.main(trace_exporter=exporter)
+
+    spans = exporter.get_finished_spans()
+    assert [span.name for span in spans] == ["analyzing"] * 8
+    assert [span.attributes.get("job.queue_wait_ms") for span in spans] == [40, 9, None, None, None, None, None, 0]
+    assert channel.basic_ack.call_args_list == [call(delivery_tag=tag) for tag in range(1, 9)]
 
 
 def test_retry_publish_failure_leaves_original_delivery_unacknowledged(setup_worker, monkeypatch):

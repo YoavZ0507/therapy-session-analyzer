@@ -89,8 +89,10 @@ def test_media_upload_through_all_workers_to_owner_quote_playback(tmp_path, monk
     api_connection = MagicMock()
     api_channel = api_connection.__enter__.return_value.channel.return_value
     worker_spans = []
+    clock = Mock(return_value=1_800_000_000_000)
 
     monkeypatch.setattr(mq, "connect_with_retry", lambda: worker_connection)
+    monkeypatch.setattr(mq, "_unix_time_ms", clock)
     monkeypatch.setattr(events_consumer.pika, "BlockingConnection", lambda _parameters: api_connection)
     for worker in (media_worker, transcription_worker, analysis_worker):
         monkeypatch.setattr(worker, "load_dotenv", Mock())
@@ -128,7 +130,11 @@ def test_media_upload_through_all_workers_to_owner_quote_playback(tmp_path, monk
 
     def publish(*, routing_key, body, properties, mandatory, **_kwargs):
         assert mandatory, f"{routing_key} was published without broker confirmation"
-        assert set(properties.headers) == {"traceparent"}
+        expected_headers = {"traceparent"}
+        if routing_key == QUEUE_ANALYSIS_JOBS:
+            expected_headers.add("x-enqueued-at-ms")
+            assert properties.headers["x-enqueued-at-ms"] == clock.return_value
+        assert set(properties.headers) == expected_headers
         delivery = SimpleNamespace(delivery_tag=len(published_jobs) + len(events) + 1)
         if routing_key == QUEUE_JOB_EVENTS:
             event = JobEventMessage.model_validate_json(body)
@@ -226,6 +232,8 @@ def test_media_upload_through_all_workers_to_owner_quote_playback(tmp_path, monk
         confirmation = client.post(f"{session_url}/roles", headers=HEADERS, json={"role_map": ROLE_MAP})
         assert confirmation.status_code == 202
         assert confirmation.json()["stage"] == "queued_analysis"
+        assert client.get(session_url, headers=HEADERS).json()["status"] == "waiting"
+        clock.return_value += 250
         run_worker(analysis_worker.main, QUEUE_ANALYSIS_JOBS)
         await_events(JobStage.ANALYZING, JobStage.CLIPPING_QUOTES)
         assert client.get(session_url, headers=HEADERS).json()["stage"] == "clipping_quotes"
@@ -281,6 +289,7 @@ def test_media_upload_through_all_workers_to_owner_quote_playback(tmp_path, monk
     roles_request, = (span for span in later_api_spans if span.name == "POST /sessions/{job_id}/roles")
     prepared, transcribed, analyzed, clipped = worker_spans
     assert [span.name for span in worker_spans] == ["processing_media", "transcribing", "analyzing", "clipping_quotes"]
+    assert [span.attributes.get("job.queue_wait_ms") for span in worker_spans] == [None, None, 250, None]
     assert [
         (span.parent.trace_id, span.parent.span_id)
         for span in (prepared, transcribed, confirmed, analyzed, clipped)

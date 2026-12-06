@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import time
 import wave
@@ -94,6 +95,13 @@ def wait_for_stage(client, session_url, expected_stage):
     pytest.fail(f"Expected {expected_stage} for {session_url}. Last state: {job}")
 
 
+def console_spans(logs):
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"(?m)^\{", logs):
+        span, _ = decoder.raw_decode(logs, match.start())
+        yield span
+
+
 def test_compose_recovers_same_job_after_worker_and_stack_restart(compose):
     compose("up", "--build", "-d", timeout=600)
     api_url = wait_for_api(compose)
@@ -159,14 +167,33 @@ def test_compose_recovers_same_job_after_worker_and_stack_restart(compose):
         for private_path in (session_url, f"{session_url}/transcript", f"{session_url}/result", playback["url"]):
             assert client.get(private_path, headers=OTHER_HEADERS).status_code == 404
 
-    api_logs_before_restart = compose("logs", "--no-color", "session-api").decode()
+    api_logs_before_restart = compose("logs", "--no-color", "--no-log-prefix", "session-api").decode()
+    analysis_logs = compose("logs", "--no-color", "--no-log-prefix", "analysis-worker").decode()
+    api_spans = list(console_spans(api_logs_before_restart))
+    job_api_spans = [span for span in api_spans if span["attributes"].get("job.id") == job_id]
+    submission_span, = (span for span in api_spans if span["name"] == "POST /sessions")
+    confirmation_span, = (span for span in job_api_spans if span["name"] == "confirm_roles")
+    completion_span, = (
+        span for span in job_api_spans
+        if span["name"] == "job.events" and span["attributes"]["job.stage"] == "completed"
+    )
+    analysis_span, = (
+        span for span in console_spans(analysis_logs)
+        if span["name"] == "analyzing" and span["attributes"].get("job.id") == job_id
+    )
+    assert analysis_span["attributes"]["job.queue_wait_ms"] > 0
+    assert confirmation_span["parent_id"] == submission_span["context"]["span_id"]
+    assert analysis_span["parent_id"] == confirmation_span["context"]["span_id"]
+    assert {
+        span["context"]["trace_id"] for span in (submission_span, confirmation_span, analysis_span, completion_span)
+    } == {submission_span["context"]["trace_id"]}
     signature = httpx.URL(signed_url).params["ticket"].rsplit(".", 1)[1]
     for service, stages in (
         ("media-worker", ("processing_media", "clipping_quotes")),
         ("transcription-worker", ("transcribing",)),
         ("analysis-worker", ("analyzing",)),
     ):
-        worker_logs = compose("logs", "--no-color", service).decode()
+        worker_logs = analysis_logs if service == "analysis-worker" else compose("logs", "--no-color", service).decode()
         assert f'"service.name": "{service}"' in worker_logs
         assert f'"job.id": "{job_id}"' in worker_logs
         for stage in stages:

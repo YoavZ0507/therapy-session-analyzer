@@ -8,15 +8,26 @@ import time
 from typing import Callable, Type, TypeVar
 
 import pika
-from opentelemetry.context import attach, detach
+from opentelemetry.context import attach, create_key, detach, get_value, set_value
 from pika.adapters.blocking_connection import BlockingChannel
 from pydantic import BaseModel, ValidationError
 
-from shared.schemas import ALL_QUEUES
+from shared.schemas import ALL_QUEUES, QUEUE_ANALYSIS_JOBS
 from shared.tracing import TRACEPARENT, current_traceparent, message_trace_context
 
 logger = logging.getLogger(__name__)
 ModelT = TypeVar("ModelT", bound=BaseModel)
+ANALYSIS_ENQUEUED_AT = "x-enqueued-at-ms"
+_ANALYSIS_QUEUE_WAIT = create_key("analysis_queue_wait_ms")
+
+
+def _unix_time_ms() -> int:
+    return time.time_ns() // 1_000_000
+
+
+def analysis_queue_wait_ms() -> int | None:
+    wait_ms = get_value(_ANALYSIS_QUEUE_WAIT)
+    return wait_ms if isinstance(wait_ms, int) else None
 
 
 def get_connection_parameters() -> pika.ConnectionParameters:
@@ -76,10 +87,13 @@ def publish_message(
             declare_queues(channel)
         if confirm_delivery:
             channel.confirm_delivery()
+        body = message.model_dump_json().encode("utf-8")
+        if queue_name == QUEUE_ANALYSIS_JOBS:
+            delivery_headers[ANALYSIS_ENQUEUED_AT] = _unix_time_ms()
         channel.basic_publish(
             exchange="",
             routing_key=queue_name,
-            body=message.model_dump_json().encode("utf-8"),
+            body=body,
             mandatory=confirm_delivery,
             properties=pika.BasicProperties(
                 delivery_mode=pika.DeliveryMode.Persistent,
@@ -111,6 +125,7 @@ def consume_queue(
     """
 
     def _callback(ch: BlockingChannel, method, properties, body: bytes) -> None:
+        received_at = _unix_time_ms() if queue_name == QUEUE_ANALYSIS_JOBS else None
         try:
             parsed = model_cls.model_validate_json(body)
         except ValidationError as exc:
@@ -120,7 +135,12 @@ def consume_queue(
             ch.basic_reject(delivery_tag=method.delivery_tag, requeue=False)
             return
 
-        token = attach(message_trace_context(properties))
+        context = message_trace_context(properties)
+        if received_at is not None and properties is not None:
+            enqueued_at = (properties.headers or {}).get(ANALYSIS_ENQUEUED_AT)
+            if isinstance(enqueued_at, int) and not isinstance(enqueued_at, bool) and 0 < enqueued_at <= received_at:
+                context = set_value(_ANALYSIS_QUEUE_WAIT, received_at - enqueued_at, context)
+        token = attach(context)
         try:
             process_delivery(ch, method, properties, body, parsed)
         finally:

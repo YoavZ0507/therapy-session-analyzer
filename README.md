@@ -10,7 +10,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 
 **Milestone 5 is implemented and verified locally in mock provider mode.** New results include up to three evidence-backed questions with a rationale. The Session API reuses jobs or saved transcripts on repeat submission. Session owners can save verified quotes as bookmarks with private notes. The next task is demonstrating this flow in Requestly.
 
-**Milestone 6 is in progress.** The Session API and all three workers can export connected OpenTelemetry spans. The local media-to-playback test verifies the trace across RabbitMQ deliveries and role confirmation after an API restart using a simulated broker. The next task is measuring analysis queue wait and verifying the trace against persisted job status in Compose.
+**Milestone 6 is in progress.** The API and all three workers export connected OpenTelemetry spans, and the Analysis Worker records queue wait on each measured attempt. Local tests use a simulated broker and clock to verify the measurement and correlate the trace with job status. The Compose check is ready for verification with a live broker. The next implementation task is comparing a local processing change with `cProfile`.
 
 | Step | Scope | Status |
 |---|---|---|
@@ -36,7 +36,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 | 19 | Demonstrate the Milestone 5 workflow in Requestly. | Pending. |
 | 20 | Export local OpenTelemetry spans for worker processing. | Implemented. Local tests cover media preparation, transcription, analysis, quote clipping, and safe error status. |
 | 21 | Propagate trace context and link role confirmation to the original job. | Implemented. Local tests verify parent spans across all four services, role confirmation after an API restart, and retry compatibility. Compose verification of propagation is pending. |
-| 22 | Record analysis queue timing and verify the trace against job status. | Pending. |
+| 22 | Record analysis queue timing and verify the trace against job status. | Implemented and verified locally with a simulated broker and clock. The opt-in Compose test checks the measured wait and trace against the completed job. Live verification is pending. |
 | 23 | Compare a local Python processing change with cProfile. | Pending. |
 
 ## Current capabilities
@@ -74,6 +74,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 - Start all six containers from one script. The API uses a named SQLite volume and exposes port 8000 on the local machine.
 - Export local job processing spans from the Media, Transcription, and Analysis workers, including job ID, stage, timing, and failure status.
 - Continue a job's trace across RabbitMQ deliveries and progress events. Role confirmation resumes the submission trace using context saved in SQLite.
+- Record the time from publication to receipt of each analysis attempt as `job.queue_wait_ms` on its processing span.
 - Continue accepting sessions and processing transcription while the Analysis Worker is stopped. The Compose recovery test checks the pending analysis message, completion under the original job ID, and retrieval of the transcript, result, and clip after `docker compose down` and startup.
 
 The automated API suite and standalone media-to-playback system test use real SQLite and mocked RabbitMQ and SeaweedFS connections. The system test invokes all four services and uses mock transcription, a mock LLM, and a simulated FFmpeg process.
@@ -225,6 +226,8 @@ Each job keeps its `job_id` throughout processing. The [Pydantic message models]
 
 The publisher adds the optional W3C `traceparent` AMQP header to each job or event when an active trace is available. It carries the trace ID, parent span ID, and trace flags alongside the existing JSON body. Consumers fall back to a root span when the header is missing or invalid. Retry publications retain `x-retries` and carry forward valid trace context. Incoming HTTP trace headers and baggage are excluded from propagation.
 
+Each `analysis.jobs` publication adds `x-enqueued-at-ms` as an AMQP integer containing the Unix timestamp in milliseconds. A republished retry gets a fresh timestamp. RabbitMQ redelivery of the same message retains its original timestamp. The Analysis Worker accepts existing messages with missing or invalid timing headers and omits the measurement for those deliveries.
+
 | Queue and model | Producer → Consumer | Payload and current behavior |
 |---|---|---|
 | `media.jobs` · `MediaJobMessage` | Session API or Analysis Worker → Media Worker | The API publishes `prepare` with an uploaded file key and any cutting times. The Analysis Worker publishes `clip_quotes` with the prepared audio key in `media_key`, quote IDs and ranges in `quote_clips`, and the saved analysis `result_key`. |
@@ -295,7 +298,7 @@ The [transcription job handler](transcription_worker/jobs.py) reports `transcrib
 
 The [transcription consumer](transcription_worker/__main__.py) rejects malformed deliveries and allows three attempts for processing failures. Exhausted Deepgram failures include a reason such as request rejection with the HTTP status code, connection failure, or an invalid response. It acknowledges a delivery after RabbitMQ confirms its replacement or final event. An unconfirmed event at the attempt limit leaves the delivery unacknowledged for redelivery.
 
-Local verification passed 133 tests across `tests/` and `system_tests/`, with two infrastructure tests and the opt-in Compose recovery test skipped because Docker was unavailable. The standalone media-to-playback test checks trace IDs and span parentage across all four services, including role confirmation after an API restart. It uses real SQLite and a simulated broker. Earlier Compose recovery verification covered console spans, job reuse, bookmark persistence, topic search, and signed playback with mock providers. Trace propagation still needs verification against the live broker.
+Local verification passed 134 tests with live infrastructure checks excluded. The analysis consumer and media-to-playback tests use a simulated broker and clock to verify queue timing, retry timestamps, and trace correlation with job status. The standalone media-to-playback test also checks span parentage across all four services and role confirmation after an API restart. The opt-in Compose test checks tracing and timing against a live broker and awaits verification because Docker was unavailable.
 
 ### Manual topic search demo
 
@@ -319,7 +322,7 @@ Set `WORKER_TRACE_CONSOLE=true` in `.env` and apply it with `docker compose up -
 python -m pytest -q tests/test_worker_tracing.py tests/test_trace_privacy.py
 ```
 
-Enable both `SESSION_TRACE_CONSOLE=true` and `WORKER_TRACE_CONSOLE=true` to follow the same trace ID from submission through worker processing and the Session API's `job.events` spans. The dispatch span for role confirmation is named `confirm_roles`. External export, analysis queue wait instrumentation, and Compose verification of the connected trace are pending.
+Enable both `SESSION_TRACE_CONSOLE=true` and `WORKER_TRACE_CONSOLE=true` to follow the same trace ID from submission through worker processing and the Session API's `job.events` spans. The dispatch span for role confirmation is named `confirm_roles`. The `analyzing` span records `job.queue_wait_ms` when the enqueue and receive timestamps are valid. It measures from just before publication to the worker's delivery callback using the services' wall clocks. The worker omits negative readings. External export remains pending.
 
 Run the local automated suite from the project root:
 
@@ -341,7 +344,7 @@ Run the [recovery test](system_tests/test_compose_recovery.py) with Docker runni
 RUN_COMPOSE_RECOVERY=1 python -m pytest -q system_tests/test_compose_recovery.py
 ```
 
-The test starts the stack with `up --build -d` under a unique Compose project name. The [test override](system_tests/compose.recovery.yaml) enables the mock providers, leaves the infrastructure ports internal, and assigns the Session API an available localhost port. Each run uses fresh named volumes. It verifies a pending RabbitMQ message while the Analysis Worker is stopped, then completes the same media job and checks that the transcript, result, and 0.9-second WAV survive a normal `down` and startup. After the assertions, cleanup removes the temporary project's containers, volumes, and locally built service images.
+The test starts the stack with `up --build -d` under a unique Compose project name. The [test override](system_tests/compose.recovery.yaml) enables the mock providers, leaves the infrastructure ports internal, and assigns the Session API an available localhost port. Each run uses fresh named volumes. It checks the pending RabbitMQ message while the Analysis Worker is stopped, then checks the queue wait and matches the dispatch, analysis, and completion spans to the same job and trace. It also checks that the transcript, result, and 0.9-second WAV survive a normal `down` and startup. After the assertions, cleanup removes the temporary project's containers, volumes, and locally built service images.
 
 [API routes](session_api/main.py) · [SQLite persistence](session_api/db.py) · [Event consumer](session_api/events_consumer.py) · [FFmpeg interface](media_worker/ffmpeg.py) · [Submission tests](tests/test_session_submission.py)
 

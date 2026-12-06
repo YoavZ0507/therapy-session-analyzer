@@ -8,7 +8,7 @@ from opentelemetry.context import Context
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import ConsoleSpanExporter, SimpleSpanProcessor, SpanExporter
-from opentelemetry.trace import Link, NoOpTracerProvider, SpanKind, StatusCode, Tracer, get_current_span
+from opentelemetry.trace import Link, NoOpTracerProvider, Span, SpanKind, StatusCode, Tracer, get_current_span
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from .schemas import JobEventMessage, JobStage, JobStatus
@@ -60,14 +60,14 @@ def job_span(
     tracer: Tracer, job_id: str, stage: JobStage, *,
     name: str | None = None, kind: SpanKind = SpanKind.CONSUMER,
     context: Context | None = None, links: tuple[Link, ...] = (),
-) -> Iterator[None]:
+) -> Iterator[Span]:
     with tracer.start_as_current_span(
         name or stage.value, context=context, kind=kind, links=links,
         attributes={"job.id": job_id, "job.stage": stage.value},
         record_exception=False, set_status_on_exception=False,
     ) as span:
         try:
-            yield
+            yield span
         except Exception:
             span.set_status(StatusCode.ERROR)
             raise
