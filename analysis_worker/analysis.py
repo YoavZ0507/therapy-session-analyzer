@@ -75,6 +75,7 @@ def _legacy_kind(feeling: str) -> FindingKind:
 
 def _verify_evidence(
     job: AnalysisJobMessage, turns_by_id: dict[str, list[Turn]], exchange_ids: set[str], turn_ids: list[str],
+    playback_urls: dict[float, str],
 ) -> list[VerifiedQuote]:
     if not turn_ids:
         raise InvalidEvidence("no_client_evidence")
@@ -83,9 +84,11 @@ def _verify_evidence(
         raise InvalidEvidence("outside_exchange")
     if job.source_type == SourceType.TRANSCRIPT and job.youtube_url:
         for quote in evidence:
-            quote.playback = YouTubePlayback(
-                url=build_youtube_quote_url(job.youtube_url, job.excerpt_start_seconds, quote.start_time)
-            )
+            url = playback_urls.get(quote.start_time)
+            if url is None:
+                url = build_youtube_quote_url(job.youtube_url, job.excerpt_start_seconds, quote.start_time)
+                playback_urls[quote.start_time] = url
+            quote.playback = YouTubePlayback(url=url)
     return evidence
 
 
@@ -93,6 +96,7 @@ def analyze(job: AnalysisJobMessage, turns: Sequence[Turn], model: AnalysisModel
     if model is None:
         model = create_analysis_model()
     turns_by_id = index_transcript(turns)
+    playback_urls: dict[float, str] = {}
     findings = []
     follow_up_questions = []
     rejected_items = []
@@ -103,7 +107,7 @@ def analyze(job: AnalysisJobMessage, turns: Sequence[Turn], model: AnalysisModel
         exchange_ids = {turn.id for turn in exchange}
         for item_index, candidate in enumerate(proposal.findings):
             try:
-                evidence = _verify_evidence(job, turns_by_id, exchange_ids, candidate.client_turn_ids)
+                evidence = _verify_evidence(job, turns_by_id, exchange_ids, candidate.client_turn_ids, playback_urls)
             except InvalidEvidence as exc:
                 rejected_items.append(RejectedItem(
                     item_type="finding", exchange_index=exchange_index, item_index=item_index, reason=exc.reason,
@@ -122,7 +126,7 @@ def analyze(job: AnalysisJobMessage, turns: Sequence[Turn], model: AnalysisModel
 
         for item_index, candidate in enumerate(proposal.follow_up_questions):
             try:
-                evidence = _verify_evidence(job, turns_by_id, exchange_ids, candidate.client_turn_ids)
+                evidence = _verify_evidence(job, turns_by_id, exchange_ids, candidate.client_turn_ids, playback_urls)
             except InvalidEvidence as exc:
                 rejected_items.append(RejectedItem(
                     item_type="follow_up_question", exchange_index=exchange_index, item_index=item_index,

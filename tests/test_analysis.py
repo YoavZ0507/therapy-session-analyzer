@@ -11,7 +11,7 @@ from analysis_worker import llm
 from analysis_worker.analysis import InvalidAnalysisFormat, analyze
 from analysis_worker.llm import MockAnalysisModel, ModelResponseError, OpenAIAnalysisModel, create_analysis_model
 from project_models import ANALYSIS_LLM_MODEL
-from shared.schemas import AnalysisJobMessage, Turn
+from shared.schemas import AnalysisJobMessage, Turn, build_youtube_quote_url
 
 TURNS = [
     Turn(id="t1", speaker="Speaker 0", text="How was work?", start_time=0, end_time=2),
@@ -25,7 +25,9 @@ JOB = AnalysisJobMessage(
 EMPTY_PROPOSAL = '{"findings": [], "follow_up_questions": []}'
 
 
-def test_mock_analysis_keeps_client_evidence_and_builds_youtube_playback():
+def test_mock_analysis_keeps_client_evidence_and_builds_youtube_playback(monkeypatch):
+    build_url = Mock(wraps=build_youtube_quote_url)
+    monkeypatch.setattr("analysis_worker.analysis.build_youtube_quote_url", build_url)
     result = analyze(JOB, TURNS, MockAnalysisModel())
 
     assert result.job_id == JOB.job_id
@@ -37,6 +39,13 @@ def test_mock_analysis_keeps_client_evidence_and_builds_youtube_playback():
     assert (quote.turn_id, quote.text, quote.start_time, quote.end_time) == ("t2", TURNS[1].text, 15, 19)
     assert quote.playback is not None
     assert parse_qs(urlparse(quote.playback.url).query) == {"v": ["7LD8iC4NqXM"], "t": ["135s"]}
+    build_url.assert_called_once_with(JOB.youtube_url, 120, 15)
+
+    next_job = JOB.model_copy(update={"excerpt_start_seconds": 180})
+    next_result = analyze(next_job, TURNS, MockAnalysisModel())
+    next_quote = next_result.findings[0].evidence[0]
+    assert parse_qs(urlparse(next_quote.playback.url).query)["t"] == ["195s"]
+    assert build_url.call_count == 2
 
 
 def test_analysis_rejects_whole_items_with_bad_references_and_keeps_valid_items():

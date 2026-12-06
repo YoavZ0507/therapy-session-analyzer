@@ -10,7 +10,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 
 **Milestone 5 is implemented and verified locally in mock provider mode.** New results include up to three evidence-backed questions with a rationale. The Session API reuses jobs or saved transcripts on repeat submission. Session owners can save verified quotes as bookmarks with private notes. The next task is demonstrating this flow in Requestly.
 
-**Milestone 6 is in progress.** The API and all three workers export connected OpenTelemetry spans, and the Analysis Worker records queue wait on each measured attempt. Local tests use a simulated broker and clock to verify the measurement and correlate the trace with job status. The Compose check is ready for verification with a live broker. The next implementation task is comparing a local processing change with `cProfile`.
+**Milestone 6 is in progress.** The API and all three workers export connected OpenTelemetry spans, and the Analysis Worker records queue wait on each measured attempt. Local tests use a simulated broker and clock to verify the measurement and correlate the trace with job status. The local `cProfile` comparison verified that reusing playback URLs reduced processing time for the synthetic workload with identical output. The next task is running the Compose verification with a live broker.
 
 | Step | Scope | Status |
 |---|---|---|
@@ -37,7 +37,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 | 20 | Export local OpenTelemetry spans for worker processing. | Implemented. Local tests cover media preparation, transcription, analysis, quote clipping, and safe error status. |
 | 21 | Propagate trace context and link role confirmation to the original job. | Implemented. Local tests verify parent spans across all four services, role confirmation after an API restart, and retry compatibility. Compose verification of propagation is pending. |
 | 22 | Record analysis queue timing and verify the trace against job status. | Implemented and verified locally with a simulated broker and clock. The opt-in Compose test checks the measured wait and trace against the completed job. Live verification is pending. |
-| 23 | Compare a local Python processing change with cProfile. | Pending. |
+| 23 | Compare a local Python processing change with cProfile. | Verified locally. Reusing playback URLs halved URL-building calls on the synthetic transcript, reduced the measured runtime, and preserved byte-identical output. |
 
 ## Current capabilities
 
@@ -57,6 +57,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 - Verify every proposed item's references against unique client turns from the session transcript. Return rejection reasons for invalid items alongside verified findings and questions.
 - Send overlapping transcript exchanges to the analysis model. Store separate findings for distinct feelings about the same topic, with evidence taken from the original transcript.
 - Run analysis locally with the mock model and attach timestamped YouTube playback links for transcript submissions.
+- Reuse the YouTube URL for a cited start time within one analysis run. A reproducible local profiling script measures the analysis path using a synthetic transcript and mock model.
 - Process one analysis job using the S3 storage interface and an injected event publisher. A retry can reuse an already stored result.
 - Run `python -m analysis_worker` to consume and validate `analysis.jobs` messages. The worker rejects malformed deliveries before processing and acknowledges a valid delivery after its handler returns.
 - Retry a failed analysis attempt with a confirmed replacement delivery, reuse an already stored result, and publish a failure reason if processing attempts are exhausted.
@@ -323,6 +324,16 @@ python -m pytest -q tests/test_worker_tracing.py tests/test_trace_privacy.py
 ```
 
 Enable both `SESSION_TRACE_CONSOLE=true` and `WORKER_TRACE_CONSOLE=true` to follow the same trace ID from submission through worker processing and the Session API's `job.events` spans. The dispatch span for role confirmation is named `confirm_roles`. The `analyzing` span records `job.queue_wait_ms` when the enqueue and receive timestamps are valid. It measures from just before publication to the worker's delivery callback using the services' wall clocks. The worker omits negative readings. External export remains pending.
+
+### Profile local analysis
+
+Run the profiling script from the project root. It calls the analysis function directly with a fixed synthetic transcript and `MockAnalysisModel`. This exercises exchange construction, proposal validation, evidence verification, and playback URL assembly without network calls. The script reports the median runtime per analysis from unprofiled timing samples, then prints the `cProfile` report sorted by cumulative time. The result hash supports comparisons, and `--result` saves the JSON for a byte-for-byte comparison. [Profiling script](scripts/profile_analysis.py)
+
+```bash
+python -m scripts.profile_analysis --turns 300 --iterations 50 --repeat 7
+```
+
+On Python 3.14.0, comparing the same script against commit `237b2dd` and the playback URL reuse change, calls to `build_youtube_quote_url` fell from 5,000 to 2,500 per 50-analysis profile. Across three runs per version, the median analysis time ranged from 1.488 to 1.524 ms before the change and 1.122 to 1.133 ms after it. The output JSON matched byte for byte. These times describe the local synthetic workload.
 
 Run the local automated suite from the project root:
 
