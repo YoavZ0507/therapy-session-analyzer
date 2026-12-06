@@ -10,7 +10,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 
 **Milestone 5 is implemented and verified locally in mock provider mode.** New results include up to three evidence-backed questions with a rationale. The Session API reuses jobs or saved transcripts on repeat submission. Session owners can save verified quotes as bookmarks with private notes. The next task is demonstrating this flow in Requestly.
 
-**Milestone 6 is in progress.** The API and all three workers export connected OpenTelemetry spans, and the Analysis Worker records queue wait on each measured attempt. Local tests use a simulated broker and clock to verify the measurement and correlate the trace with job status. The local `cProfile` comparison verified that reusing playback URLs reduced processing time for the synthetic workload with identical output. The next task is running the Compose verification with a live broker.
+**Milestone 6 is in progress.** The API and all three workers can export connected OpenTelemetry spans to the console or to New Relic over OTLP/HTTP. The Analysis Worker records queue timing, and submission spans distinguish transcript reuse and analyzed-result reuse. Local broker and clock tests previously verified queue wait against job status. The local `cProfile` comparison verified improved playback URL assembly with identical output. The next tasks are running the updated local tests and verifying the traces in New Relic against the Compose workflow.
 
 | Step | Scope | Status |
 |---|---|---|
@@ -38,6 +38,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 | 21 | Propagate trace context and link role confirmation to the original job. | Implemented. Local tests verify parent spans across all four services, role confirmation after an API restart, and retry compatibility. Compose verification of propagation is pending. |
 | 22 | Record analysis queue timing and verify the trace against job status. | Implemented and verified locally with a simulated broker and clock. The opt-in Compose test checks the measured wait and trace against the completed job. Live verification is pending. |
 | 23 | Compare a local Python processing change with cProfile. | Verified locally. Reusing playback URLs halved URL-building calls on the synthetic transcript, reduced the measured runtime, and preserved byte-identical output. |
+| 24 | Export traces to New Relic and record transcript and analysis cache hits. | Implemented. Updated local tests and live New Relic verification are pending. |
 
 ## Current capabilities
 
@@ -76,6 +77,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 - Export local job processing spans from the Media, Transcription, and Analysis workers, including job ID, stage, timing, and failure status.
 - Continue a job's trace across RabbitMQ deliveries and progress events. Role confirmation resumes the submission trace using context saved in SQLite.
 - Record the time from publication to receipt of each analysis attempt as `job.queue_wait_ms` on its processing span.
+- Export trace batches over OTLP/HTTP from the Session API and workers and record transcript and analysis cache hits for successful submission items. Verification of the remote export is pending.
 - Continue accepting sessions and processing transcription while the Analysis Worker is stopped. The Compose recovery test checks the pending analysis message, completion under the original job ID, and retrieval of the transcript, result, and clip after `docker compose down` and startup.
 
 The automated API suite and standalone media-to-playback system test use real SQLite and mocked RabbitMQ and SeaweedFS connections. The system test invokes all four services and uses mock transcription, a mock LLM, and a simulated FFmpeg process.
@@ -213,6 +215,8 @@ An item can include an optional `analysis_prompt` to focus the analysis. The ana
 
 When the API finds a previous matching job it includes `excerpt_match` with that job's `job_id` and `transcript_ready`. If the analysis settings also match, the top-level `job_id` identifies that existing job, with its current title and status. This path publishes no new messages. The database checks again when inserting a job so concurrent identical submissions publish only once.
 
+When tracing is enabled, each successful item gets a `submission.cache` span under its `POST /sessions` request span. `submission.item_index` matches the item's response index. `transcription.cache_hit` indicates that the item reused a saved transcript. `analysis.cache_hit` indicates that it reused a completed analysis with a saved result reference. `job.reused` also covers an existing job that is still in progress. A new analysis of a saved transcript reports a transcription hit and an analysis miss. The span contains only the item index and these three booleans.
+
 Changed settings get a new job ID. For a saved media transcript, the job also shares the prepared audio so the new result can produce its own quote clips. Media without confirmed roles waits for role confirmation on the new job. If the matching media is still being transcribed, a request with changed settings reports that the caller can retry once the transcript is ready. Jobs from before fingerprinting remain readable. Jobs that have only an excerpt fingerprint can supply saved artifacts for a new analysis.
 
 - **Media input.** Provide `title`, `source_type: "media"`, `media_kind`, and `file_field`. The value of `file_field` names the multipart file part. For `full`, also provide `start_seconds` and `duration_seconds`. For `clip`, attach the pre-cut file and omit the cutting times.
@@ -299,7 +303,7 @@ The [transcription job handler](transcription_worker/jobs.py) reports `transcrib
 
 The [transcription consumer](transcription_worker/__main__.py) rejects malformed deliveries and allows three attempts for processing failures. Exhausted Deepgram failures include a reason such as request rejection with the HTTP status code, connection failure, or an invalid response. It acknowledges a delivery after RabbitMQ confirms its replacement or final event. An unconfirmed event at the attempt limit leaves the delivery unacknowledged for redelivery.
 
-Local verification passed 134 tests with live infrastructure checks excluded. The analysis consumer and media-to-playback tests use a simulated broker and clock to verify queue timing, retry timestamps, and trace correlation with job status. The standalone media-to-playback test also checks span parentage across all four services and role confirmation after an API restart. The opt-in Compose test checks tracing and timing against a live broker and awaits verification because Docker was unavailable.
+The previous local verification passed 134 tests with live infrastructure checks excluded. The analysis consumer and media-to-playback tests use a simulated broker and clock to check queue timing, retry timestamps, and trace correlation with job status. The standalone media-to-playback test also checks span parentage across all four services and role confirmation after an API restart. Tests for remote exporter wiring, submission cache spans, and the new timing attributes were added and await execution. The opt-in Compose check and live New Relic export still need verification.
 
 ### Manual topic search demo
 
@@ -323,7 +327,11 @@ Set `WORKER_TRACE_CONSOLE=true` in `.env` and apply it with `docker compose up -
 python -m pytest -q tests/test_worker_tracing.py tests/test_trace_privacy.py
 ```
 
-Enable both `SESSION_TRACE_CONSOLE=true` and `WORKER_TRACE_CONSOLE=true` to follow the same trace ID from submission through worker processing and the Session API's `job.events` spans. The dispatch span for role confirmation is named `confirm_roles`. The `analyzing` span records `job.queue_wait_ms` when the enqueue and receive timestamps are valid. It measures from just before publication to the worker's delivery callback using the services' wall clocks. The worker omits negative readings. External export remains pending.
+Enable both `SESSION_TRACE_CONSOLE=true` and `WORKER_TRACE_CONSOLE=true` to follow the same trace ID from submission through worker processing and the Session API's `job.events` spans. The dispatch span for role confirmation is named `confirm_roles`. When queue timing is valid, the `analyzing` span records `job.enqueued_at_ms`, `job.received_at_ms`, and their difference as `job.queue_wait_ms`. The timestamps come from service wall clocks immediately before publication and at the start of the worker's delivery callback. The worker omits negative readings.
+
+### New Relic trace export
+
+Set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` and `OTEL_EXPORTER_OTLP_TRACES_HEADERS` in the Git-ignored `.env` and apply the settings with `docker compose up --build -d`. The endpoint includes `/v1/traces`. US accounts use `https://otlp.nr-data.net/v1/traces` and EU accounts use `https://otlp.eu01.nr-data.net/v1/traces`. Set the header value to `api-key=<ingest-license-key>` with the key for the same account. Compose passes the settings to the API and all three workers. The SDK sends spans in batches and console export can be enabled simultaneously. An empty endpoint disables remote export. [New Relic OTLP endpoint](https://docs.newrelic.com/docs/opentelemetry/best-practices/opentelemetry-otlp/)
 
 ### Profile local analysis
 

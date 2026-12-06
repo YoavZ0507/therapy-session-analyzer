@@ -7,6 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from uuid import uuid4
 
+from opentelemetry.trace import Tracer
 from pydantic import BaseModel, ValidationError
 from starlette.datastructures import FormData, UploadFile
 
@@ -30,13 +31,31 @@ logger = logging.getLogger(__name__)
 Publisher = Callable[[str, BaseModel], None]
 
 
-def _set_match(result: SubmissionResult, match: sqlite3.Row, *, reuse_job: bool = False) -> None:
-    result.excerpt_match = ExcerptMatch(job_id=match["job_id"], transcript_ready=match["transcript_key"] is not None)
-    if reuse_job:
-        result.job_id = match["job_id"]
-        result.title = match["title"]
-        result.stage = JobStage(match["stage"])
-        result.status = JobStatus(match["status"])
+def _record_cache(
+    tracer: Tracer | None, index: int, *,
+    transcript_hit: bool, analysis_hit: bool = False, reused_job: bool = False,
+) -> None:
+    if tracer is not None:
+        tracer.start_span("submission.cache", attributes={
+            "submission.item_index": index,
+            "job.reused": reused_job,
+            "transcription.cache_hit": transcript_hit,
+            "analysis.cache_hit": analysis_hit,
+        }).end()
+
+
+def _reuse_job(result: SubmissionResult, match: sqlite3.Row, tracer: Tracer | None) -> None:
+    transcript_ready = match["transcript_key"] is not None
+    result.excerpt_match = ExcerptMatch(job_id=match["job_id"], transcript_ready=transcript_ready)
+    result.job_id = match["job_id"]
+    result.title = match["title"]
+    result.stage = JobStage(match["stage"])
+    result.status = JobStatus(match["status"])
+    _record_cache(
+        tracer, result.index, transcript_hit=transcript_ready,
+        analysis_hit=result.stage == JobStage.COMPLETED and match["result_key"] is not None,
+        reused_job=True,
+    )
 
 
 def submit_sessions(
@@ -46,6 +65,8 @@ def submit_sessions(
     db_path: Path,
     storage_factory: Callable[[], S3Storage],
     publish: Publisher,
+    *,
+    tracer: Tracer | None = None,
 ) -> list[SubmissionResult]:
     results = []
     storage = None
@@ -83,17 +104,17 @@ def submit_sessions(
             settings = analysis_fingerprint(submission.analysis_prompt)
             existing = db.find_matching_analysis(db_path, owner_id, fingerprint, settings, role_map)
             if existing is not None:
-                _set_match(result, existing, reuse_job=True)
+                _reuse_job(result, existing, tracer)
                 continue
 
             previous = db.find_matching_excerpt(db_path, owner_id, fingerprint)
             if previous is not None:
-                _set_match(result, previous)
                 transcript_key, audio_key = previous["transcript_key"], previous["audio_key"]
+                result.excerpt_match = ExcerptMatch(job_id=previous["job_id"], transcript_ready=transcript_key is not None)
             if is_media and previous is not None and transcript_key is None:
                 existing = db.find_matching_analysis(db_path, owner_id, fingerprint, settings, role_map)
                 if existing is not None:
-                    _set_match(result, existing, reuse_job=True)
+                    _reuse_job(result, existing, tracer)
                     continue
                 result.error = "This excerpt is still being transcribed. Retry after the transcript is ready."
                 continue
@@ -156,18 +177,19 @@ def submit_sessions(
                     storage.delete_object(new_object_key)
                 except Exception as exc:
                     logger.warning("Could not remove superseded input for job %s (%s)", job_id, type(exc).__name__)
-            _set_match(result, existing, reuse_job=True)
+            _reuse_job(result, existing, tracer)
             continue
 
         result.job_id, result.stage, result.status = job_id, stage, JobStatus.WAITING
-        if message is None:
-            continue
-        try:
-            publish(queue, message)
-        except Exception as exc:
-            logger.warning("Publication could not be confirmed for job %s (%s)", job_id, type(exc).__name__)
-            result.stage = JobStage.FAILED
-            result.status = JobStatus.FAILED
-            result.error = "Could not confirm that the job was queued."
-            db.mark_failed(db_path, job_id, result.error)
+        if message is not None:
+            try:
+                publish(queue, message)
+            except Exception as exc:
+                logger.warning("Publication could not be confirmed for job %s (%s)", job_id, type(exc).__name__)
+                result.stage = JobStage.FAILED
+                result.status = JobStatus.FAILED
+                result.error = "Could not confirm that the job was queued."
+                db.mark_failed(db_path, job_id, result.error)
+                continue
+        _record_cache(tracer, index, transcript_hit=transcript_key is not None and new_object_key is None)
     return results

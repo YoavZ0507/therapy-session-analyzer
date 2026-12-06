@@ -15,6 +15,7 @@ import pika
 import pytest
 from botocore.exceptions import ClientError
 from fastapi.testclient import TestClient
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from analysis_worker import __main__ as analysis_worker
 from session_api import events_consumer
@@ -309,6 +310,56 @@ def test_concurrent_identical_submissions_publish_only_once(setup_api):
     assert set(read_jobs(db_path)) == {first["job_id"]}
     publish.assert_called_once()
     storage.delete_object.assert_called_once()
+
+
+def test_submission_spans_distinguish_saved_results_from_pending_jobs_and_reanalysis(tmp_path):
+    exporter = InMemorySpanExporter()
+    storage = Mock(spec=S3Storage)
+    storage.get_json.return_value = TRANSCRIPT["turns"]
+    publish = Mock()
+    db_path = tmp_path / "jobs.sqlite"
+    app = create_app(
+        db_path, storage_factory=lambda: storage, publish=publish, event_consumer=None,
+        owner_tokens=OWNER_TOKENS, trace_exporter=exporter,
+    )
+    attachment = ("recording", ("video.mp4", b"same media", "video/mp4"))
+
+    with TestClient(app) as client:
+        original, = post_sessions(client, [MEDIA], attachment).raise_for_status().json()
+        job_id = original["job_id"]
+        pending, = post_sessions(client, [MEDIA], attachment).raise_for_status().json()
+        assert pending["job_id"] == job_id
+        apply_job_event(db_path, JobEventMessage(
+            job_id=job_id, stage=JobStage.WAITING_ROLE_CONFIRMATION, status=JobStatus.WAITING,
+            data={"transcript_key": "transcripts/ready.json", "audio_key": "audio/ready.wav"},
+        ))
+        assert client.post(
+            f"/sessions/{job_id}/roles", json={"role_map": TRANSCRIPT["role_map"]}, headers=OWNER_HEADER,
+        ).status_code == 202
+        apply_job_event(db_path, JobEventMessage(
+            job_id=job_id, stage=JobStage.COMPLETED, status=JobStatus.FINISHED,
+            data={"result_key": "results/ready.json"},
+        ))
+        repeat, revised = post_sessions(
+            client, [MEDIA, {**MEDIA, "analysis_prompt": "Focus on work."}], attachment,
+        ).raise_for_status().json()
+        assert repeat["job_id"] == job_id
+        assert revised["job_id"] != job_id
+
+    spans = exporter.get_finished_spans()
+    cache_spans = [span for span in spans if span.name == "submission.cache"]
+    fields = ("submission.item_index", "job.reused", "transcription.cache_hit", "analysis.cache_hit")
+    assert [tuple(span.attributes[field] for field in fields) for span in cache_spans] == [
+        (0, False, False, False),
+        (0, True, False, False),
+        (0, True, True, True),
+        (1, False, True, False),
+    ]
+    last_request = [span for span in spans if span.name == "POST /sessions"][-1]
+    assert [span.parent for span in cache_spans[-2:]] == [last_request.context] * 2
+    assert [call.args[0] for call in publish.call_args_list] == [
+        QUEUE_MEDIA_JOBS, QUEUE_ANALYSIS_JOBS, QUEUE_ANALYSIS_JOBS,
+    ]
 
 
 def test_single_transcript_infers_explicit_speaker_roles(setup_api):

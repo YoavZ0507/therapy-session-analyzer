@@ -79,7 +79,7 @@ def create_app(
                 stop.set()
                 await run_in_threadpool(consumer.join, 6)
             if provider is not None:
-                provider.shutdown()
+                await run_in_threadpool(provider.shutdown)
 
     app = FastAPI(title="Therapy Session Explorer", lifespan=lifespan)
     app.add_middleware(RequestTracingMiddleware)
@@ -104,7 +104,8 @@ def create_app(
         if not isinstance(items, list) or not items:
             raise HTTPException(422, "sessions must be a non-empty JSON array.")
         return await run_in_threadpool(
-            submit_sessions, items, await request.form(), owner_id, db_path, storage_factory, publish
+            submit_sessions, items, await request.form(), owner_id, db_path, storage_factory, publish,
+            tracer=app.state.request_tracer,
         )
 
     @app.get("/sessions", response_model_exclude_none=True)

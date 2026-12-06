@@ -57,8 +57,15 @@ def test_exported_spans_exclude_credentials_transcripts_and_clip_links(tmp_path,
         monkeypatch.setattr(db, "get_job", unavailable)
         assert client.get(path, headers=headers).status_code == 500
 
-        spans = exporter.get_finished_spans()
+        exported_spans = exporter.get_finished_spans()
+        cache_span, = (span for span in exported_spans if span.name == "submission.cache")
+        assert cache_span.attributes == {
+            "submission.item_index": 0, "job.reused": False,
+            "transcription.cache_hit": False, "analysis.cache_hit": False,
+        }
+        spans = [span for span in exported_spans if span.name != "submission.cache"]
         assert len(spans) == 8
+        assert cache_span.parent == spans[0].context
         expected = [
             ("POST", "/sessions", 202), ("GET", "/sessions/{job_id}/transcript", 200),
             ("POST", "/sessions/{job_id}/quotes/{quote_id}/link", 200),
@@ -73,7 +80,7 @@ def test_exported_spans_exclude_credentials_transcripts_and_clip_links(tmp_path,
             assert span.attributes == attributes
             assert span.status.status_code == (StatusCode.ERROR if status == 500 else StatusCode.UNSET)
             assert not span.events
-        exported = "\n".join(span.to_json() for span in spans)
+        exported = "\n".join(span.to_json() for span in exported_spans)
 
     for private_value in (
         owner_token, invalid_token, signing_key, quote_text, private_youtube_url, link, job_id,

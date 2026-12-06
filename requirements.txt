@@ -4,3 +4,4 @@ boto3>=1.36
 python-dotenv>=1.0.1
 httpx>=0.28
 opentelemetry-sdk>=1.32,<2
+opentelemetry-exporter-otlp-proto-http>=1.32,<2

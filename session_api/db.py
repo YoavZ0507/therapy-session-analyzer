@@ -127,7 +127,7 @@ def _matching_analysis(
     roles = json.dumps(role_map, sort_keys=True) if role_map is not None else None
     return connection.execute(
         """
-        SELECT job_id, title, stage, status, transcript_key
+        SELECT job_id, title, stage, status, transcript_key, result_key
         FROM jobs
         WHERE owner_id = ? AND excerpt_fingerprint = ? AND analysis_fingerprint = ?
           AND (? IS NULL OR role_map = ?) AND status != ?

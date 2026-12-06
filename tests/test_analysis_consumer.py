@@ -149,6 +149,12 @@ def test_analysis_spans_measure_each_attempt_from_its_own_publication(setup_work
     spans = exporter.get_finished_spans()
     assert [span.name for span in spans] == ["analyzing"] * 8
     assert [span.attributes.get("job.queue_wait_ms") for span in spans] == [40, 9, None, None, None, None, None, 0]
+    assert [span.attributes.get("job.enqueued_at_ms") for span in spans] == [
+        first_enqueue, first_enqueue + 200, None, None, None, None, None, first_enqueue + 209,
+    ]
+    assert [span.attributes.get("job.received_at_ms") for span in spans] == [
+        first_enqueue + 40, first_enqueue + 209, None, None, None, None, None, first_enqueue + 209,
+    ]
     assert channel.basic_ack.call_args_list == [call(delivery_tag=tag) for tag in range(1, 9)]
 
 

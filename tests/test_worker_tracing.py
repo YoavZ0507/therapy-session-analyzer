@@ -1,5 +1,7 @@
 """Verify local worker spans and their privacy using exported OpenTelemetry data."""
 
+import sys
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -8,7 +10,45 @@ from opentelemetry.trace import SpanKind, StatusCode
 
 from analysis_worker import __main__ as analysis_worker
 from media_worker import __main__ as media_worker
+from shared.tracing import create_tracer_provider
 from transcription_worker import __main__ as transcription_worker
+
+
+def test_configured_otlp_exports_all_service_names_without_a_network_connection(monkeypatch):
+    service_names = ("session-api", "media-worker", "transcription-worker", "analysis-worker")
+    endpoint = "https://example.invalid/v1/traces"
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
+    assert create_tracer_provider("session-api", "TEST_TRACE_CONSOLE") is None
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", endpoint)
+    exporters = [InMemorySpanExporter() for _ in service_names]
+    exporter_factory = Mock(side_effect=exporters)
+    monkeypatch.setitem(
+        sys.modules, "opentelemetry.exporter.otlp.proto.http.trace_exporter",
+        SimpleNamespace(OTLPSpanExporter=exporter_factory),
+    )
+
+    for service, remote_exporter in zip(service_names, exporters, strict=True):
+        provider = create_tracer_provider(service, "TEST_TRACE_CONSOLE")
+        assert provider is not None
+        try:
+            provider.get_tracer(__name__).start_span("test span").end()
+            assert provider.force_flush()
+        finally:
+            provider.shutdown()
+        span, = remote_exporter.get_finished_spans()
+        assert span.resource.attributes["service.name"] == service
+
+    assert exporter_factory.call_count == len(service_names)
+    assert all(call.kwargs == {"endpoint": endpoint} for call in exporter_factory.call_args_list)
+    injected = InMemorySpanExporter()
+    provider = create_tracer_provider("session-api", "TEST_TRACE_CONSOLE", injected)
+    assert provider is not None
+    try:
+        provider.get_tracer(__name__).start_span("test span").end()
+    finally:
+        provider.shutdown()
+    assert len(injected.get_finished_spans()) == 1
+    assert exporter_factory.call_count == len(service_names)
 
 
 @pytest.mark.parametrize(("worker", "service", "handler_name", "stage", "payload"), [

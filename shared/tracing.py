@@ -1,4 +1,4 @@
-"""Local OpenTelemetry exporters and worker job spans."""
+"""OpenTelemetry exporters and job spans."""
 
 import os
 from collections.abc import Iterator
@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from opentelemetry.context import Context
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import ConsoleSpanExporter, SimpleSpanProcessor, SpanExporter
+from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter, SimpleSpanProcessor, SpanExporter
 from opentelemetry.trace import Link, NoOpTracerProvider, Span, SpanKind, StatusCode, Tracer, get_current_span
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
@@ -36,12 +36,20 @@ def message_trace_context(properties: object) -> Context:
 def create_tracer_provider(
     service_name: str, console_flag: str, exporter: SpanExporter | None = None,
 ) -> TracerProvider | None:
-    if exporter is None:
-        if os.getenv(console_flag, "false").strip().lower() != "true":
-            return None
-        exporter = ConsoleSpanExporter()
+    console_enabled = exporter is None and os.getenv(console_flag, "").strip().lower() == "true"
+    endpoint = os.getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "").strip() if exporter is None else ""
+    if exporter is None and not console_enabled and not endpoint:
+        return None
+
     provider = TracerProvider(resource=Resource({"service.name": service_name}), shutdown_on_exit=False)
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    if exporter is not None:
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+    elif console_enabled:
+        provider.add_span_processor(SimpleSpanProcessor(ConsoleSpanExporter()))
+    if endpoint:
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+
+        provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint)))
     return provider
 
 

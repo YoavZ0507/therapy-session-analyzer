@@ -18,16 +18,16 @@ from shared.tracing import TRACEPARENT, current_traceparent, message_trace_conte
 logger = logging.getLogger(__name__)
 ModelT = TypeVar("ModelT", bound=BaseModel)
 ANALYSIS_ENQUEUED_AT = "x-enqueued-at-ms"
-_ANALYSIS_QUEUE_WAIT = create_key("analysis_queue_wait_ms")
+_ANALYSIS_QUEUE_TIMING = create_key("analysis_queue_timing")
 
 
 def _unix_time_ms() -> int:
     return time.time_ns() // 1_000_000
 
 
-def analysis_queue_wait_ms() -> int | None:
-    wait_ms = get_value(_ANALYSIS_QUEUE_WAIT)
-    return wait_ms if isinstance(wait_ms, int) else None
+def analysis_queue_timing() -> dict[str, int]:
+    timing = get_value(_ANALYSIS_QUEUE_TIMING)
+    return timing if isinstance(timing, dict) else {}
 
 
 def get_connection_parameters() -> pika.ConnectionParameters:
@@ -139,7 +139,11 @@ def consume_queue(
         if received_at is not None and properties is not None:
             enqueued_at = (properties.headers or {}).get(ANALYSIS_ENQUEUED_AT)
             if isinstance(enqueued_at, int) and not isinstance(enqueued_at, bool) and 0 < enqueued_at <= received_at:
-                context = set_value(_ANALYSIS_QUEUE_WAIT, received_at - enqueued_at, context)
+                context = set_value(_ANALYSIS_QUEUE_TIMING, {
+                    "job.enqueued_at_ms": int(enqueued_at),
+                    "job.received_at_ms": received_at,
+                    "job.queue_wait_ms": received_at - enqueued_at,
+                }, context)
         token = attach(context)
         try:
             process_delivery(ch, method, properties, body, parsed)
