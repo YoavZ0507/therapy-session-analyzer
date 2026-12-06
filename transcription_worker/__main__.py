@@ -11,7 +11,7 @@ from opentelemetry.sdk.trace.export import SpanExporter
 from shared.mq import consume_queue, publish_message
 from shared.s3 import S3Storage
 from shared.schemas import QUEUE_JOB_EVENTS, QUEUE_TRANSCRIBE_JOBS, JobEventMessage, JobStage, JobStatus, TranscribeJobMessage
-from shared.tracing import mark_worker_failure, worker_job_span, worker_tracer
+from shared.tracing import mark_worker_failure, job_span, worker_tracer
 
 from .jobs import process_transcription_job
 from .transcriber import DeepgramTranscriber, MockTranscriber, Transcriber, TranscriptionProviderError
@@ -71,7 +71,7 @@ def main(*, trace_exporter: SpanExporter | None = None) -> None:
     storage = S3Storage()
     with worker_tracer("transcription-worker", trace_exporter) as tracer:
         def handler(job: TranscribeJobMessage) -> None:
-            with worker_job_span(tracer, job.job_id, JobStage.TRANSCRIBING):
+            with job_span(tracer, job.job_id, JobStage.TRANSCRIBING):
                 process_transcription_job(job, storage=storage, publish=_publish_event, transcriber=transcriber)
 
         consume_queue(

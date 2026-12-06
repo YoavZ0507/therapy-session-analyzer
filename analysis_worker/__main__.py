@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from shared.mq import consume_queue, publish_message
 from shared.s3 import S3Storage
 from shared.schemas import QUEUE_ANALYSIS_JOBS, QUEUE_JOB_EVENTS, AnalysisJobMessage, JobEventMessage, JobStage, JobStatus
-from shared.tracing import mark_worker_failure, worker_job_span, worker_tracer
+from shared.tracing import mark_worker_failure, job_span, worker_tracer
 
 from .jobs import process_analysis_job
 from .llm import PROJECT_ENV_FILE, ModelResponseError, create_analysis_model
@@ -59,7 +59,7 @@ def main(*, trace_exporter: SpanExporter | None = None) -> None:
     model = create_analysis_model()
     with worker_tracer("analysis-worker", trace_exporter) as tracer:
         def handler(job: AnalysisJobMessage) -> None:
-            with worker_job_span(tracer, job.job_id, JobStage.ANALYZING):
+            with job_span(tracer, job.job_id, JobStage.ANALYZING):
                 process_analysis_job(job, storage=storage, publish=_publish_event, model=model)
 
         consume_queue(

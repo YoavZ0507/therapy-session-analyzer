@@ -68,7 +68,10 @@ def create_app(
         consumer = None
         try:
             if event_consumer is not None:
-                consumer = Thread(target=event_consumer, args=(db_path, stop), name="job-events", daemon=True)
+                consumer_kwargs = {"tracer": app.state.request_tracer} if event_consumer is consume_job_events else {}
+                consumer = Thread(
+                    target=event_consumer, args=(db_path, stop), kwargs=consumer_kwargs, name="job-events", daemon=True,
+                )
                 consumer.start()
             yield
         finally:
@@ -287,7 +290,9 @@ def create_app(
 
     @app.post("/sessions/{job_id}/roles", status_code=202, response_model_exclude_none=True)
     def confirm_session_roles(job_id: str, owner_id: OwnerId, confirmation: RoleConfirmation) -> SessionStatus:
-        return confirm_roles(db_path, owner_id, job_id, confirmation, storage_factory, publish)
+        return confirm_roles(
+            db_path, owner_id, job_id, confirmation, storage_factory, publish, tracer=app.state.request_tracer,
+        )
 
     return app
 

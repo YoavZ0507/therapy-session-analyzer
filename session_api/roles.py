@@ -8,9 +8,11 @@ from time import time
 
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import HTTPException
+from opentelemetry.trace import Link, NoOpTracer, SpanKind, Tracer, get_current_span
 
 from shared.s3 import S3Storage
 from shared.schemas import QUEUE_ANALYSIS_JOBS, AnalysisJobMessage, JobStage
+from shared.tracing import extract_traceparent, job_span
 
 from . import db
 from .schemas import RoleConfirmation, SessionStatus, transcript_adapter
@@ -27,6 +29,8 @@ def confirm_roles(
     confirmation: RoleConfirmation,
     storage_factory: Callable[[], S3Storage],
     publish: Publisher,
+    *,
+    tracer: Tracer | None = None,
 ) -> SessionStatus:
     job = db.get_role_confirmation_job(db_path, owner_id, job_id)
     if job is None:
@@ -66,8 +70,16 @@ def confirm_roles(
             return SessionStatus.model_validate(dict(latest))
         raise HTTPException(409, "Speaker roles could not be confirmed in the current state. Check the session status.")
 
+    submission_context = extract_traceparent(job["traceparent"])
+    has_submission = get_current_span(submission_context).get_span_context().is_valid
+    request_context = get_current_span().get_span_context()
+    links = (Link(request_context),) if has_submission and request_context.is_valid else ()
     try:
-        publish(QUEUE_ANALYSIS_JOBS, message)
+        with job_span(
+            tracer or NoOpTracer(), job_id, JobStage.QUEUED_ANALYSIS, name="confirm_roles",
+            kind=SpanKind.INTERNAL, context=submission_context if has_submission else None, links=links,
+        ):
+            publish(QUEUE_ANALYSIS_JOBS, message)
     except Exception as exc:
         db.finish_role_dispatch(db_path, job_id, until, confirmed=False)
         logger.warning("Could not confirm analysis dispatch for job %s (%s)", job_id, type(exc).__name__)

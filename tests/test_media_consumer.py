@@ -12,6 +12,7 @@ import pika
 import pytest
 from botocore.exceptions import ClientError
 from fastapi.testclient import TestClient
+from opentelemetry.trace import get_current_span
 
 from analysis_worker import __main__ as analysis_worker
 from analysis_worker.llm import MockAnalysisModel
@@ -321,7 +322,16 @@ def test_invalid_quote_audio_reports_clipping_failure_instead_of_completion(monk
     consumer.basic_ack.assert_called_once_with(delivery_tag=1)
 
 
-def test_media_consumer_retries_storage_failure_and_reports_exhaustion(monkeypatch, media_broker):
+@pytest.mark.parametrize(
+    ("traceparent", "propagates"),
+    [
+        (None, False), (42, False), ("invalid", False),
+        ("00-0123456789abcdef0123456789abcdef-1234567890abcdef-01", True),
+    ],
+)
+def test_media_consumer_retries_storage_failure_and_reports_exhaustion(
+    monkeypatch, media_broker, traceparent, propagates,
+):
     consumer, publisher = media_broker
     error = ClientError({"Error": {"Code": "ServiceUnavailable"}}, "PutObject")
     handler = Mock(side_effect=error)
@@ -329,19 +339,24 @@ def test_media_consumer_retries_storage_failure_and_reports_exhaustion(monkeypat
     monkeypatch.setattr(worker, "S3Storage", Mock())
 
     def consume():
-        deliver(consumer, 1, JOB.model_dump_json().encode())
+        deliver(consumer, 1, JOB.model_dump_json().encode(), {"traceparent": traceparent})
         for tag in (2, 3):
             retry = publisher.basic_publish.call_args.kwargs
             assert retry["routing_key"] == QUEUE_MEDIA_JOBS and retry["mandatory"]
-            assert retry["properties"].headers == {"x-retries": tag - 1}
+            expected = {"x-retries": tag - 1}
+            if propagates:
+                expected["traceparent"] = traceparent
+            assert retry["properties"].headers == expected
             deliver(consumer, tag, retry["body"], retry["properties"].headers)
 
     consumer.start_consuming.side_effect = consume
     worker.main()
 
     assert handler.call_count == 3
+    assert not get_current_span().get_span_context().is_valid
     failed = publisher.basic_publish.call_args.kwargs
     assert failed["routing_key"] == QUEUE_JOB_EVENTS and failed["mandatory"]
+    assert failed["properties"].headers == ({"traceparent": traceparent} if propagates else {})
     assert JobEventMessage.model_validate_json(failed["body"]) == JobEventMessage(
         job_id=JOB.job_id, stage=JobStage.PROCESSING_MEDIA, status=JobStatus.FAILED,
         error="Media storage failed after 3 attempts.",

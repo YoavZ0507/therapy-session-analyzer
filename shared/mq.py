@@ -8,10 +8,12 @@ import time
 from typing import Callable, Type, TypeVar
 
 import pika
+from opentelemetry.context import attach, detach
 from pika.adapters.blocking_connection import BlockingChannel
 from pydantic import BaseModel, ValidationError
 
 from shared.schemas import ALL_QUEUES
+from shared.tracing import TRACEPARENT, current_traceparent, message_trace_context
 
 logger = logging.getLogger(__name__)
 ModelT = TypeVar("ModelT", bound=BaseModel)
@@ -62,6 +64,10 @@ def publish_message(
     confirm_delivery: bool = False,
 ) -> None:
     """Publish a Pydantic model as a persistent JSON message to a durable queue."""
+    delivery_headers = dict(headers or {})
+    delivery_headers.pop(TRACEPARENT, None)
+    if (traceparent := current_traceparent()) is not None:
+        delivery_headers[TRACEPARENT] = traceparent
     connection = None
     try:
         if channel is None:
@@ -78,7 +84,7 @@ def publish_message(
             properties=pika.BasicProperties(
                 delivery_mode=pika.DeliveryMode.Persistent,
                 content_type="application/json",
-                headers=headers or {},
+                headers=delivery_headers,
             ),
         )
     finally:
@@ -114,6 +120,13 @@ def consume_queue(
             ch.basic_reject(delivery_tag=method.delivery_tag, requeue=False)
             return
 
+        token = attach(message_trace_context(properties))
+        try:
+            process_delivery(ch, method, properties, body, parsed)
+        finally:
+            detach(token)
+
+    def process_delivery(ch: BlockingChannel, method, properties, body: bytes, parsed: ModelT) -> None:
         try:
             handler(parsed)
         except Exception as exc:  # noqa: BLE001 - worker loop must classify retry vs permanent failure

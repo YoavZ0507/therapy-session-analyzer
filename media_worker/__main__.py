@@ -12,7 +12,7 @@ from pydantic import BaseModel, model_validator
 from shared.mq import consume_queue, publish_message
 from shared.s3 import S3Storage
 from shared.schemas import QUEUE_JOB_EVENTS, QUEUE_MEDIA_JOBS, JobEventMessage, JobStage, JobStatus, MediaJobMessage
-from shared.tracing import mark_worker_failure, worker_job_span, worker_tracer
+from shared.tracing import mark_worker_failure, job_span, worker_tracer
 
 from .ffmpeg import FFmpeg, FFmpegError
 from .jobs import process_media_job
@@ -90,7 +90,7 @@ def main(*, trace_exporter: SpanExporter | None = None) -> None:
     with worker_tracer("media-worker", trace_exporter) as tracer:
         def handler(job: QueuedMediaJobMessage) -> None:
             stage = JobStage.CLIPPING_QUOTES if job.action == "clip_quotes" else JobStage.PROCESSING_MEDIA
-            with worker_job_span(tracer, job.job_id, stage):
+            with job_span(tracer, job.job_id, stage):
                 _handle_delivery(job, storage, ffmpeg)
 
         consume_queue(

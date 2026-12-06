@@ -20,6 +20,7 @@ from shared.schemas import (
     MediaJobMessage,
     MediaKind,
 )
+from shared.tracing import current_traceparent
 
 from . import db
 from .excerpts import analysis_fingerprint, media_excerpt_fingerprint, transcript_excerpt_fingerprint
@@ -142,6 +143,7 @@ def submit_sessions(
                 db_path, job_id=job_id, owner_id=owner_id, submission=submission, stage=stage,
                 media_key=media_key, transcript_key=transcript_key, audio_key=audio_key, role_map=role_map,
                 excerpt_fingerprint=fingerprint, analysis_fingerprint=settings,
+                traceparent=current_traceparent(),
             )
         except Exception as exc:
             logger.warning("Failed to store input for job %s (%s)", job_id, type(exc).__name__)

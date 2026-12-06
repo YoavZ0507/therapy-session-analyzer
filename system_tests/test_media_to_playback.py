@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, Mock
 import pytest
 from botocore.exceptions import ClientError
 from fastapi.testclient import TestClient
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from analysis_worker import __main__ as analysis_worker
 from media_worker import __main__ as media_worker
@@ -87,6 +88,7 @@ def test_media_upload_through_all_workers_to_owner_quote_playback(tmp_path, monk
     worker_channel = worker_connection.__enter__.return_value.channel.return_value
     api_connection = MagicMock()
     api_channel = api_connection.__enter__.return_value.channel.return_value
+    worker_spans = []
 
     monkeypatch.setattr(mq, "connect_with_retry", lambda: worker_connection)
     monkeypatch.setattr(events_consumer.pika, "BlockingConnection", lambda _parameters: api_connection)
@@ -126,6 +128,7 @@ def test_media_upload_through_all_workers_to_owner_quote_playback(tmp_path, monk
 
     def publish(*, routing_key, body, properties, mandatory, **_kwargs):
         assert mandatory, f"{routing_key} was published without broker confirmation"
+        assert set(properties.headers) == {"traceparent"}
         delivery = SimpleNamespace(delivery_tag=len(published_jobs) + len(events) + 1)
         if routing_key == QUEUE_JOB_EVENTS:
             event = JobEventMessage.model_validate_json(body)
@@ -160,7 +163,9 @@ def test_media_upload_through_all_workers_to_owner_quote_playback(tmp_path, monk
     def run_worker(entrypoint, expected_queue):
         assert inbox[expected_queue].qsize() == 1, f"expected one job on {expected_queue}"
         ack_count = worker_channel.basic_ack.call_count
-        entrypoint()
+        exporter = InMemorySpanExporter()
+        entrypoint(trace_exporter=exporter)
+        worker_spans.extend(exporter.get_finished_spans())
         assert worker_channel.basic_consume.call_args.kwargs["queue"] == expected_queue
         assert worker_channel.basic_ack.call_count == ack_count + 1
 
@@ -182,12 +187,21 @@ def test_media_upload_through_all_workers_to_owner_quote_playback(tmp_path, monk
     api_channel.basic_ack.side_effect = ack_event
 
     manifest = [{"title": "System test clip", "source_type": "media", "media_kind": "clip", "file_field": "clip"}]
-    app = create_app(
-        tmp_path / "jobs.sqlite", owner_tokens={"reviewer": "test-reviewer-token", "other": "test-other-token"},
-    )
-    with TestClient(app) as client:
+    before_restart, after_restart = InMemorySpanExporter(), InMemorySpanExporter()
+
+    def app(exporter):
+        return create_app(
+            tmp_path / "jobs.sqlite", owner_tokens={"reviewer": "test-reviewer-token", "other": "test-other-token"},
+            trace_exporter=exporter,
+        )
+
+    with TestClient(app(before_restart)) as client:
         submission = client.post(
-            "/sessions", headers=HEADERS,
+            "/sessions", headers={
+                **HEADERS,
+                "traceparent": "00-0123456789abcdef0123456789abcdef-1234567890abcdef-01",
+                "baggage": "owner=private",
+            },
             files=[("sessions", (None, json.dumps(manifest))), ("clip", ("clip.mp4", UPLOADED_CLIP, "video/mp4"))],
         )
         assert submission.status_code == 202
@@ -208,6 +222,7 @@ def test_media_upload_through_all_workers_to_owner_quote_playback(tmp_path, monk
         client_turn = transcript.json()[1]
         assert inbox[QUEUE_ANALYSIS_JOBS].empty()
 
+    with TestClient(app(after_restart)) as client:
         confirmation = client.post(f"{session_url}/roles", headers=HEADERS, json={"role_map": ROLE_MAP})
         assert confirmation.status_code == 202
         assert confirmation.json()["stage"] == "queued_analysis"
@@ -257,3 +272,31 @@ def test_media_upload_through_all_workers_to_owner_quote_playback(tmp_path, monk
     assert api_channel.basic_reject.call_args_list == []
     assert worker_channel.basic_reject.call_args_list == []
     assert all(deliveries.empty() for deliveries in inbox.values())
+
+    first_api_spans = before_restart.get_finished_spans()
+    later_api_spans = after_restart.get_finished_spans()
+    submitted, = (span for span in first_api_spans if span.name == "POST /sessions")
+    assert f"{submitted.context.trace_id:032x}" != "0123456789abcdef0123456789abcdef"
+    confirmed, = (span for span in later_api_spans if span.name == "confirm_roles")
+    roles_request, = (span for span in later_api_spans if span.name == "POST /sessions/{job_id}/roles")
+    prepared, transcribed, analyzed, clipped = worker_spans
+    assert [span.name for span in worker_spans] == ["processing_media", "transcribing", "analyzing", "clipping_quotes"]
+    assert [
+        (span.parent.trace_id, span.parent.span_id)
+        for span in (prepared, transcribed, confirmed, analyzed, clipped)
+    ] == [
+        (span.context.trace_id, span.context.span_id)
+        for span in (submitted, prepared, submitted, confirmed, analyzed)
+    ]
+    assert [link.context for link in confirmed.links] == [roles_request.context]
+    span_parents = {
+        JobStage.PROCESSING_MEDIA: prepared, JobStage.QUEUED_TRANSCRIPTION: prepared,
+        JobStage.TRANSCRIBING: transcribed, JobStage.WAITING_ROLE_CONFIRMATION: transcribed,
+        JobStage.ANALYZING: analyzed, JobStage.CLIPPING_QUOTES: analyzed, JobStage.COMPLETED: clipped,
+    }
+    received = [span for span in (*first_api_spans, *later_api_spans) if span.name == QUEUE_JOB_EVENTS]
+    assert [span.attributes["job.stage"] for span in received] == [event.stage for event in events]
+    for span in received:
+        parent = span_parents[span.attributes["job.stage"]]
+        assert (span.parent.trace_id, span.parent.span_id) == (parent.context.trace_id, parent.context.span_id)
+    assert {span.context.trace_id for span in (*worker_spans, *received, confirmed)} == {submitted.context.trace_id}

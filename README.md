@@ -10,7 +10,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 
 **Milestone 5 is implemented and verified locally in mock provider mode.** New results include up to three evidence-backed questions with a rationale. The Session API reuses jobs or saved transcripts on repeat submission. Session owners can save verified quotes as bookmarks with private notes. The next task is demonstrating this flow in Requestly.
 
-**Milestone 6 is in progress.** The Session API and all three workers can export local OpenTelemetry spans. The next task is carrying trace context through RabbitMQ so the spans can be connected across services.
+**Milestone 6 is in progress.** The Session API and all three workers can export connected OpenTelemetry spans. The local media-to-playback test verifies the trace across RabbitMQ deliveries and role confirmation after an API restart using a simulated broker. The next task is measuring analysis queue wait and verifying the trace against persisted job status in Compose.
 
 | Step | Scope | Status |
 |---|---|---|
@@ -35,7 +35,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 | 18 | Save verified quotes as private bookmarks with optional notes. | Implemented. Tests cover owner-only access, note updates, deletion, restart recovery, and playback. |
 | 19 | Demonstrate the Milestone 5 workflow in Requestly. | Pending. |
 | 20 | Export local OpenTelemetry spans for worker processing. | Implemented. Local tests cover media preparation, transcription, analysis, quote clipping, and safe error status. |
-| 21 | Propagate trace context and link role confirmation to the original job. | Pending. |
+| 21 | Propagate trace context and link role confirmation to the original job. | Implemented. Local tests verify parent spans across all four services, role confirmation after an API restart, and retry compatibility. Compose verification of propagation is pending. |
 | 22 | Record analysis queue timing and verify the trace against job status. | Pending. |
 | 23 | Compare a local Python processing change with cProfile. | Pending. |
 
@@ -73,6 +73,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 - Run `python -m transcription_worker` to consume `transcribe.jobs` with confirmed event publication and bounded retries.
 - Start all six containers from one script. The API uses a named SQLite volume and exposes port 8000 on the local machine.
 - Export local job processing spans from the Media, Transcription, and Analysis workers, including job ID, stage, timing, and failure status.
+- Continue a job's trace across RabbitMQ deliveries and progress events. Role confirmation resumes the submission trace using context saved in SQLite.
 - Continue accepting sessions and processing transcription while the Analysis Worker is stopped. The Compose recovery test checks the pending analysis message, completion under the original job ID, and retrieval of the transcript, result, and clip after `docker compose down` and startup.
 
 The automated API suite and standalone media-to-playback system test use real SQLite and mocked RabbitMQ and SeaweedFS connections. The system test invokes all four services and uses mock transcription, a mock LLM, and a simulated FFmpeg process.
@@ -222,6 +223,8 @@ Changed settings get a new job ID. For a saved media transcript, the job also sh
 
 Each job keeps its `job_id` throughout processing. The [Pydantic message models](shared/schemas.py) define the message fields and defaults.
 
+The publisher adds the optional W3C `traceparent` AMQP header to each job or event when an active trace is available. It carries the trace ID, parent span ID, and trace flags alongside the existing JSON body. Consumers fall back to a root span when the header is missing or invalid. Retry publications retain `x-retries` and carry forward valid trace context. Incoming HTTP trace headers and baggage are excluded from propagation.
+
 | Queue and model | Producer → Consumer | Payload and current behavior |
 |---|---|---|
 | `media.jobs` · `MediaJobMessage` | Session API or Analysis Worker → Media Worker | The API publishes `prepare` with an uploaded file key and any cutting times. The Analysis Worker publishes `clip_quotes` with the prepared audio key in `media_key`, quote IDs and ranges in `quote_clips`, and the saved analysis `result_key`. |
@@ -235,6 +238,7 @@ Each job keeps its `job_id` throughout processing. The [Pydantic message models]
 - A transcript is a JSON array of turns with `id`, `speaker`, `text`, `start_time`, and `end_time`. Turn times are relative to the excerpt start, in seconds. YouTube quote timestamps add `excerpt_start_seconds` to the turn start.
 - Queued stages and `waiting_role_confirmation` use `waiting`. Processing stages use `running`. `completed` uses `finished`. A failure uses `status: "failed"` with a reason in `error`. For failures tied to a specific processing stage, report that stage so the API can discard stale failures.
 - A media transcript-ready event includes `data.transcript_key` and the `data.audio_key` needed later for quote playback. The API also accepts earlier events that only carry `data.transcript_key`. A completion event includes `data.result_key` when a stored analysis result is available for retrieval.
+- SQLite stores the submission span's `traceparent` in a nullable column on `jobs`. After checking ownership, role confirmation uses that context as the parent of the dispatch span and links the role-confirmation request span. Existing jobs without stored context continue under the role-confirmation request's trace when API tracing is enabled. The stored trace context is internal.
 - The event consumer acknowledges valid deliveries after SQLite processing. Duplicate or late events preserve newer progress, and unknown job IDs do not create jobs. The consumer rejects malformed events and reconnects without acknowledging a delivery if a transient database failure interrupts processing.
 
 The [media preparation handler](media_worker/jobs.py) publishes `processing_media` with `running`. It stores an excerpt cut from a full upload at `media/{job_id}/excerpt.mp4` and uses the original key for a pre-cut upload. It extracts mono PCM WAV audio from the excerpt and stores it at `audio/{job_id}.wav`. After storage succeeds, it publishes `TranscribeJobMessage` and then reports `queued_transcription` with both `data.audio_key` and `data.excerpt_media_key`. Media processing failures report `failed`. Storage and publication errors propagate to the caller.
@@ -291,7 +295,7 @@ The [transcription job handler](transcription_worker/jobs.py) reports `transcrib
 
 The [transcription consumer](transcription_worker/__main__.py) rejects malformed deliveries and allows three attempts for processing failures. Exhausted Deepgram failures include a reason such as request rejection with the HTTP status code, connection failure, or an invalid response. It acknowledges a delivery after RabbitMQ confirms its replacement or final event. An unconfirmed event at the attempt limit leaves the delivery unacknowledged for redelivery.
 
-Local verification passed 128 tests under `tests/` and the three standalone system tests. Worker trace tests cover safe exports for all four processing stages. The Compose recovery test checks the console span output from all three workers along with job reuse, bookmark persistence, topic search, and signed playback. The live checks used mock Deepgram and OpenAI providers.
+Local verification passed 133 tests across `tests/` and `system_tests/`, with two infrastructure tests and the opt-in Compose recovery test skipped because Docker was unavailable. The standalone media-to-playback test checks trace IDs and span parentage across all four services, including role confirmation after an API restart. It uses real SQLite and a simulated broker. Earlier Compose recovery verification covered console spans, job reuse, bookmark persistence, topic search, and signed playback with mock providers. Trace propagation still needs verification against the live broker.
 
 ### Manual topic search demo
 
@@ -315,7 +319,7 @@ Set `WORKER_TRACE_CONSOLE=true` in `.env` and apply it with `docker compose up -
 python -m pytest -q tests/test_worker_tracing.py tests/test_trace_privacy.py
 ```
 
-The worker spans are currently local roots. Trace context propagation and external export remain separate work.
+Enable both `SESSION_TRACE_CONSOLE=true` and `WORKER_TRACE_CONSOLE=true` to follow the same trace ID from submission through worker processing and the Session API's `job.events` spans. The dispatch span for role confirmation is named `confirm_roles`. External export, analysis queue wait instrumentation, and Compose verification of the connected trace are pending.
 
 Run the local automated suite from the project root:
 

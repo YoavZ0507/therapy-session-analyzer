@@ -46,6 +46,7 @@ def initialize(path: Path) -> None:
                 role_map TEXT,
                 role_dispatch_until REAL,
                 roles_dispatched INTEGER NOT NULL DEFAULT 0,
+                traceparent TEXT,
                 error TEXT
             )
         """)
@@ -60,6 +61,7 @@ def initialize(path: Path) -> None:
             "role_map": "TEXT",
             "role_dispatch_until": "REAL",
             "roles_dispatched": "INTEGER NOT NULL DEFAULT 0",
+            "traceparent": "TEXT",
         }
         for name, definition in additions.items():
             if name not in columns:
@@ -88,6 +90,7 @@ def insert_job(
     analysis_fingerprint: str | None = None,
     audio_key: str | None = None,
     role_map: dict[str, str] | None = None,
+    traceparent: str | None = None,
 ) -> sqlite3.Row | None:
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.row_factory = sqlite3.Row
@@ -102,14 +105,16 @@ def insert_job(
             """
             INSERT INTO jobs
                 (job_id, owner_id, title, source_type, stage, status, media_key, transcript_key,
-                 excerpt_fingerprint, analysis_fingerprint, analysis_prompt, audio_key, role_map, roles_dispatched)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 excerpt_fingerprint, analysis_fingerprint, analysis_prompt, audio_key, role_map, roles_dispatched,
+                 traceparent)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 job_id, owner_id, submission.title, submission.source_type.value, stage.value,
                 JobStatus.WAITING.value, media_key, transcript_key, excerpt_fingerprint, analysis_fingerprint,
                 submission.analysis_prompt, audio_key, json.dumps(role_map, sort_keys=True) if role_map else None,
                 int(stage == JobStage.QUEUED_ANALYSIS and submission.source_type == "media"),
+                traceparent,
             ),
         )
         return None
@@ -318,7 +323,7 @@ def get_role_confirmation_job(path: Path, owner_id: str, job_id: str) -> sqlite3
         return connection.execute(
             """
             SELECT job_id, title, source_type, stage, status, error,
-                   transcript_key, audio_key, role_map, roles_dispatched, analysis_prompt
+                   transcript_key, audio_key, role_map, roles_dispatched, analysis_prompt, traceparent
             FROM jobs WHERE owner_id = ? AND job_id = ?
             """,
             (owner_id, job_id),

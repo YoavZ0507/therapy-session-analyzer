@@ -112,6 +112,6 @@ def test_initialize_adds_artifact_and_excerpt_fields_to_existing_database(tmp_pa
 
     with closing(sqlite3.connect(db_path)) as connection:
         row = connection.execute(
-            "SELECT title, transcript_key, result_key, status, excerpt_fingerprint FROM jobs"
+            "SELECT title, transcript_key, result_key, status, excerpt_fingerprint, traceparent FROM jobs"
         ).fetchone()
-    assert row == ("Existing", "original.json", "result.json", "finished", None)
+    assert row == ("Existing", "original.json", "result.json", "finished", None, None)
