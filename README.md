@@ -4,7 +4,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 
 ## Project status
 
-**Milestone 3 is verified in mock provider mode.** The media flow was demonstrated in Requestly, including playback from a signed link. The local API check confirmed that the original job finished and that a second authenticated user received `404` for the transcript, result, and link issuance. Docker Compose recovery and Session API log and trace privacy are covered by automated tests. Live Deepgram verification for the assignment's media requirement remains pending.
+**Milestone 3 is verified in mock provider mode, with live Deepgram transcription also verified.** The mock media flow was demonstrated in Requestly, including playback from a signed link. Local checks verified owner isolation. A fresh synthetic media submission in Requestly also reached role confirmation with timestamped turns from live Deepgram. Docker Compose recovery and Session API log and trace privacy are covered by automated tests.
 
 **Milestone 4 is in progress.** The Analysis Worker verifies and groups moments by topic, and the Session API can find them across an authenticated user's completed sessions. The next task is demonstrating the two-session search and playback in Requestly.
 
@@ -20,7 +20,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 | 3 | Build the Analysis Worker with a mock LLM and verify citations against client turns. | Complete with mocks. The transcript submission-to-result test runs both consumers and checks the stored result, final job status, verified quote, and playback link. |
 | 4 | Build the FFmpeg Media Worker and verify clipping and playback with synthetic media. | Complete. Preparation, quote dispatch, and API playback are tested with mocks. Real FFmpeg checks verified the full-video excerpt and extracted audio, plus an exact WAV quote cut. |
 | 5 | Build the Transcription Worker with mock Deepgram and run all four Python services together in Compose. | Complete. All six containers started, both input paths reached a result, and a queued analysis job completed after the Analysis Worker was stopped and started. |
-| 6 | Connect Deepgram and OpenAI and demonstrate both input paths in Requestly. | Both adapters implemented and verified with simulated HTTP responses. The media path was demonstrated in Requestly with mocks. The transcript-only Requestly demo and live provider verification are pending. |
+| 6 | Connect Deepgram and OpenAI and demonstrate both input paths in Requestly. | Live Deepgram transcription verified in Requestly with synthetic media. The media-to-playback flow was demonstrated with mock providers. Live OpenAI verification and the transcript-only Requestly demo are pending. |
 | 7 | Verify fresh Compose startup and recovery from worker and stack shutdown. | Verified with synthetic media and mock providers. The test uses the real broker, object store, database, and FFmpeg. |
 | 8 | Authenticate two test users and enforce session ownership. | Implemented. Local tests cover invalid credentials, attempts to override the owner, cross-user access, and private data in submission errors. |
 | 9 | Issue time-limited quote links and verify privacy in logs and traces. | Signed playback and Session API privacy verified locally. The trace check inspects exported OpenTelemetry spans for successful and failed requests. |
@@ -303,7 +303,9 @@ The [transcription job handler](transcription_worker/jobs.py) reports `transcrib
 
 The [transcription consumer](transcription_worker/__main__.py) rejects malformed deliveries and allows three attempts for processing failures. Exhausted Deepgram failures include a reason such as request rejection with the HTTP status code, connection failure, or an invalid response. It acknowledges a delivery after RabbitMQ confirms its replacement or final event. An unconfirmed event at the attempt limit leaves the delivery unacknowledged for redelivery.
 
-The previous local verification passed 134 tests with live infrastructure checks excluded. The analysis consumer and media-to-playback tests use a simulated broker and clock to check queue timing, retry timestamps, and trace correlation with job status. The standalone media-to-playback test also checks span parentage across all four services and role confirmation after an API restart. Tests for remote exporter wiring, submission cache spans, and the new timing attributes were added and await execution. The opt-in Compose check and live New Relic export still need verification.
+The local suite passed 136 tests with live infrastructure checks excluded, including remote exporter wiring with a test exporter, cache spans, and queue timing. The standalone media-to-playback test also checks span parentage across all four services and role confirmation after an API restart. The opt-in Compose check for trace timing and live New Relic export still need verification.
+
+A live Deepgram smoke test used a 42.7-second synthetic dialogue submitted through Requestly. The transcript returned six turns with ordered timestamps and two speaker labels, and the job reached `waiting_role_confirmation`. Deepgram grouped the first exchange under one speaker label. The later exchanges distinguished the two voices, so speaker boundaries should be reviewed before analysis.
 
 ### Manual topic search demo
 
