@@ -20,11 +20,11 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 | 3 | Build the Analysis Worker with a mock LLM and verify citations against client turns. | Complete with mocks. The transcript submission-to-result test runs both consumers and checks the stored result, final job status, verified quote, and playback link. |
 | 4 | Build the FFmpeg Media Worker and verify clipping and playback with synthetic media. | Complete. Preparation, quote dispatch, and API playback are tested with mocks. Real FFmpeg checks verified the full-video excerpt and extracted audio, plus an exact WAV quote cut. |
 | 5 | Build the Transcription Worker with mock Deepgram and run all four Python services together in Compose. | Complete. All six containers started, both input paths reached a result, and a queued analysis job completed after the Analysis Worker was stopped and started. |
-| 6 | Connect Deepgram and OpenAI and demonstrate both input paths in Requestly. | Live Deepgram transcription verified in Requestly with synthetic media. The media-to-playback flow was demonstrated with mock providers. Live OpenAI verification and the transcript-only Requestly demo are pending. |
+| 6 | Connect Deepgram and a free OpenRouter model and demonstrate both input paths in Requestly. | Live Deepgram transcription verified in Requestly with synthetic media. A live Muse Ember job completed with verified citations for a synthetic transcript submitted through the API. The media-to-playback flow was demonstrated with mock providers. The transcript-only demonstration in Requestly is pending. |
 | 7 | Verify fresh Compose startup and recovery from worker and stack shutdown. | Verified with synthetic media and mock providers. The test uses the real broker, object store, database, and FFmpeg. |
 | 8 | Authenticate two test users and enforce session ownership. | Implemented. Local tests cover invalid credentials, attempts to override the owner, cross-user access, and private data in submission errors. |
 | 9 | Issue time-limited quote links and verify privacy in logs and traces. | Signed playback and Session API privacy verified locally. The trace check inspects exported OpenTelemetry spans for successful and failed requests. |
-| 10 | Define the exchange and proposal contracts for topic and feeling analysis. | Implemented and verified with the mock model and stubbed OpenAI HTTP. |
+| 10 | Define the exchange and proposal contracts for topic and feeling analysis. | Implemented and verified with the mock model and stubbed OpenRouter HTTP. |
 | 11 | Validate each proposed item and report rejection reasons. | Implemented. Local tests verify that an item with any invalid reference is rejected, valid siblings are saved, and rejected items do not dispatch playback clips. |
 | 12 | Group verified moments within a session by topic and order them chronologically. | Implemented. Local tests cover matching labels, ordering by the earliest supporting turn, and media and YouTube playback. |
 | 13 | Find topic examples across an owner's sessions. | Implemented. Local tests cover two matches, titles, playback references, legacy results, and owner isolation. |
@@ -70,7 +70,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 - Retrieve a quote WAV through the owner-scoped API or request a signed link that plays the saved clip for five minutes.
 - Export local Session API request spans with the HTTP method, route template, status code, and timing. Trace export is opt-in.
 - Produce a deterministic two-speaker transcript through the mock transcriber and load it with the same schema used by the Analysis Worker.
-- Send prepared WAV files to Deepgram in real provider mode and map its timestamped, speaker-labeled utterances to the shared transcript schema. The Deepgram and OpenAI adapters are tested together with synthetic input and simulated HTTP responses.
+- Send prepared WAV files to Deepgram in real provider mode and map its timestamped, speaker-labeled utterances to the shared transcript schema. The Deepgram and OpenRouter adapters are tested together with synthetic input and simulated HTTP responses.
 - Process a transcription job, store its turns, and make them available for role confirmation through an injected event publisher.
 - Run `python -m transcription_worker` to consume `transcribe.jobs` with confirmed event publication and bounded retries.
 - Start all six containers from one script. The API uses a named SQLite volume and exposes port 8000 on the local machine.
@@ -291,7 +291,7 @@ The [analysis job handler](analysis_worker/jobs.py) publishes `analyzing` with `
 
 The [consumer entry point](analysis_worker/__main__.py) allows three processing attempts per job, using the `x-retries` message header. It acknowledges the original delivery after RabbitMQ confirms the replacement message or the terminal event. A processing error on the last attempt produces a failure event. If an event cannot be confirmed after the retry limit, the consumer closes with the original delivery unacknowledged. In particular, a failed completion publication leaves the saved result intact for redelivery.
 
-The [provider adapter](analysis_worker/llm.py) defaults to `USE_MOCK_LLM=true`. To enable OpenAI Chat Completions with strict Structured Outputs locally, set `USE_MOCK_LLM=false` and `LLM_API_KEY` in the Git-ignored `.env`. The tracked [environment example](.env.example) contains blank key values. Deployments can inject the same settings through the process environment. The model for the Analysis Worker is selected by `ANALYSIS_LLM_MODEL` in [project_models.py](project_models.py). The exchange payload and structured responses have been tested with mocked HTTP.
+The [provider adapter](analysis_worker/llm.py) defaults to `USE_MOCK_LLM=true`. To use OpenRouter locally, set `USE_MOCK_LLM=false` and provide an OpenRouter key in `LLM_API_KEY` in the Git-ignored `.env`. The Analysis Worker uses `meta/muse-ember-1.1:free`, configured in [project_models.py](project_models.py). The adapter restricts requests to `:free` models and specifies zero maximum prices for prompt tokens, completion tokens, and per-request fees. It sends the proposal schema as an instruction and requests JSON object output. The worker validates the proposal against the local schema and retries a format error once. The request contract has been tested with mocked HTTP. Live availability and rate limits depend on OpenRouter. [Muse Ember model](https://openrouter.ai/meta/muse-ember-1.1:free) · [Provider routing](https://openrouter.ai/docs/guides/routing/provider-selection)
 
 ## Verification and maintenance
 
@@ -306,6 +306,8 @@ The [transcription consumer](transcription_worker/__main__.py) rejects malformed
 The local suite passed 136 tests with live infrastructure checks excluded, including remote exporter wiring with a test exporter, cache spans, and queue timing. The standalone media-to-playback test also checks span parentage across all four services and role confirmation after an API restart. The opt-in Compose check for trace timing and live New Relic export still need verification.
 
 A live Deepgram smoke test used a 42.7-second synthetic dialogue submitted through Requestly. The transcript returned six turns with ordered timestamps and two speaker labels, and the job reached `waiting_role_confirmation`. Deepgram grouped the first exchange under one speaker label. The later exchanges distinguished the two voices, so speaker boundaries should be reviewed before analysis.
+
+The first live OpenRouter job with Gemma reached `analyzing` and reported a provider failure after three attempts. The rebuilt API and Analysis Worker then processed the same six synthetic turns with `meta/muse-ember-1.1:free`. The job reached `completed` with two findings, three follow-up questions, and seven evidence references across three client turns. Each reference matched the stored speaker, text, and time range. The test checked the expected timestamps in the generated playback URLs.
 
 ### Manual topic search demo
 
@@ -351,7 +353,7 @@ Run the local automated suite from the project root:
 python -m pytest -q tests/test_transcriber.py tests/test_transcription_jobs.py tests/test_media_ffmpeg.py tests/test_media_jobs.py tests/test_media_consumer.py tests/test_analysis.py tests/test_analysis_consumer.py tests/test_analysis_jobs.py tests/test_analysis_verifier.py tests/test_session_submission.py tests/test_session_events_consumer.py tests/test_schemas.py
 ```
 
-Run the [media-to-playback test](system_tests/test_media_to_playback.py) and the [provider contract test](system_tests/test_provider_contracts.py) explicitly. The default pytest test path is `tests/`, so normal test runs omit `system_tests/`. The provider contract test uses a synthetic WAV and simulated responses to verify Deepgram turn mapping, the OpenAI strict schema and format retry, and the rejection of unsupported or therapist-only citations. It runs without containers or API keys.
+Run the [media-to-playback test](system_tests/test_media_to_playback.py) and the [provider contract test](system_tests/test_provider_contracts.py) explicitly. The default pytest test path is `tests/`, so normal test runs omit `system_tests/`. The provider contract test uses a synthetic WAV and simulated responses to verify Deepgram turn mapping, the OpenRouter free-model request and format retry, and the rejection of unsupported or therapist-only citations. It runs without containers or API keys.
 
 ```bash
 python -m pytest -q system_tests/test_media_to_playback.py system_tests/test_provider_contracts.py

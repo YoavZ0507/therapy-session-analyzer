@@ -22,7 +22,7 @@ def test_provider_adapters_share_the_transcript_contract(tmp_path, monkeypatch):
     monkeypatch.setenv("USE_MOCK_DEEPGRAM", "false")
     monkeypatch.setenv("DEEPGRAM_API_KEY", "test-deepgram")
     monkeypatch.setenv("USE_MOCK_LLM", "false")
-    monkeypatch.setenv("LLM_API_KEY", "test-openai")
+    monkeypatch.setenv("LLM_API_KEY", "test-openrouter")
     requests = []
     proposal = {
         "findings": [
@@ -48,7 +48,7 @@ def test_provider_adapters_share_the_transcript_contract(tmp_path, monkeypatch):
                 {"speaker": 0, "transcript": "How was work?", "start": 0.1, "end": 0.8},
                 {"speaker": 1, "transcript": "Work was hard.", "start": 0.9, "end": 1.8},
             ]}})
-        assert request.url.host == "api.openai.com"
+        assert request.url.host == "openrouter.ai"
         content = {"findings": []} if len(requests) == 2 else proposal
         return httpx.Response(200, json={"choices": [
             {"finish_reason": "stop", "message": {"content": json.dumps(content)}},
@@ -63,7 +63,7 @@ def test_provider_adapters_share_the_transcript_contract(tmp_path, monkeypatch):
         )
         result = analyze(job, turns, create_analysis_model())
 
-    deepgram, openai_first, openai_retry = requests
+    deepgram, llm_first, llm_retry = requests
     assert (deepgram.method, deepgram.url.path) == ("POST", "/v1/listen")
     assert dict(deepgram.url.params) == {
         "model": TRANSCRIPTION_DEEPGRAM_MODEL,
@@ -77,20 +77,19 @@ def test_provider_adapters_share_the_transcript_contract(tmp_path, monkeypatch):
         ("t2", "Speaker 1", "Work was hard.", 0.9, 1.8),
     ]
 
-    assert (openai_first.method, openai_first.url.path) == ("POST", "/v1/chat/completions")
-    assert openai_first.headers["Authorization"] == "Bearer test-openai"
-    first_payload = json.loads(openai_first.content)
+    assert (llm_first.method, llm_first.url.path) == ("POST", "/api/v1/chat/completions")
+    assert llm_first.headers["Authorization"] == "Bearer test-openrouter"
+    first_payload = json.loads(llm_first.content)
     assert first_payload["model"] == ANALYSIS_LLM_MODEL
-    assert first_payload["store"] is False
-    assert first_payload["response_format"]["type"] == "json_schema"
-    assert first_payload["response_format"]["json_schema"]["strict"] is True
+    assert first_payload["response_format"] == {"type": "json_object"}
+    assert first_payload["provider"]["max_price"] == {"prompt": 0, "completion": 0, "request": 0}
     assert json.loads(first_payload["messages"][1]["content"]) == {
         "turns": [
             {"turn_id": "t1", "role": "therapist", "text": "How was work?"},
             {"turn_id": "t2", "role": "client", "text": "Work was hard."},
         ],
     }
-    retry_messages = json.loads(openai_retry.content)["messages"]
+    retry_messages = json.loads(llm_retry.content)["messages"]
     assert retry_messages[:-1] == first_payload["messages"]
     assert "follow_up_questions" in retry_messages[-1]["content"]
 

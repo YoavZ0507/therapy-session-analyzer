@@ -9,7 +9,8 @@ import pytest
 
 from analysis_worker import llm
 from analysis_worker.analysis import InvalidAnalysisFormat, analyze
-from analysis_worker.llm import MockAnalysisModel, ModelResponseError, OpenAIAnalysisModel, create_analysis_model
+from analysis_worker.llm import MockAnalysisModel, ModelResponseError, OpenRouterAnalysisModel, create_analysis_model
+from analysis_worker.schemas import AnalysisProposal
 from project_models import ANALYSIS_LLM_MODEL
 from shared.schemas import AnalysisJobMessage, Turn, build_youtube_quote_url
 
@@ -159,11 +160,12 @@ def test_second_format_error_raises_a_safe_failure():
     assert model.propose.call_count == 2
 
 
-def test_configured_provider_sends_strict_schema_and_retries_truncated_output(tmp_path, monkeypatch):
+def test_configured_provider_routes_to_free_json_model_and_retries_truncated_output(tmp_path, monkeypatch):
     requests = []
 
     def respond(request):
         requests.append(json.loads(request.content))
+        assert str(request.url) == "https://openrouter.ai/api/v1/chat/completions"
         assert request.headers["Authorization"] == "Bearer test-key"
         reason = "length" if len(requests) == 1 else "stop"
         return httpx.Response(200, json={
@@ -183,17 +185,14 @@ def test_configured_provider_sends_strict_schema_and_retries_truncated_output(tm
     assert result.findings == []
     first, second = requests
     assert first["model"] == ANALYSIS_LLM_MODEL
-    assert first["store"] is False
+    assert first["model"].endswith(":free")
+    assert first["provider"] == {
+        "require_parameters": True, "max_price": {"prompt": 0, "completion": 0, "request": 0},
+    }
     assert first["messages"][-1] == {"role": "user", "content": "Focus the analysis on this request. Focus on work."}
     assert second["messages"][:-1] == first["messages"]
-    response_format = first["response_format"]
-    assert response_format["type"] == "json_schema"
-    definition = response_format["json_schema"]
-    assert definition["strict"] is True
-    schema = definition["schema"]
-    for object_schema in [schema, *schema["$defs"].values()]:
-        assert object_schema["additionalProperties"] is False
-        assert set(object_schema["required"]) == set(object_schema["properties"])
+    assert first["response_format"] == {"type": "json_object"}
+    assert json.loads(first["messages"][0]["content"].splitlines()[-1]) == AnalysisProposal.model_json_schema()
     assert "Invalid JSON" in second["messages"][-1]["content"]
 
 
@@ -240,7 +239,7 @@ def test_long_transcript_sends_overlapping_exchanges_and_retains_distinct_feelin
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
         monkeypatch.setattr(llm.httpx, "post", client.post)
-        result = analyze(JOB, turns[::-1], OpenAIAnalysisModel("test-key", ANALYSIS_LLM_MODEL))
+        result = analyze(JOB, turns[::-1], OpenRouterAnalysisModel("test-key", ANALYSIS_LLM_MODEL))
 
     assert [[turn["turn_id"] for turn in request["turns"]] for request in requests] == [
         [f"t{index}" for index in range(8)], [f"t{index}" for index in range(6, 12)],
@@ -260,13 +259,13 @@ def test_long_transcript_sends_overlapping_exchanges_and_retains_distinct_feelin
 def test_provider_refusal_does_not_enter_the_format_retry(monkeypatch):
     request = Mock(side_effect=lambda *_args, **_kwargs: httpx.Response(
         200,
-        request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions"),
+        request=httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions"),
         json={"choices": [{"finish_reason": "stop", "message": {"refusal": "declined"}}]},
     ))
     monkeypatch.setattr(llm.httpx, "post", request)
 
     with pytest.raises(ModelResponseError, match="did not complete"):
-        analyze(JOB, TURNS, OpenAIAnalysisModel("test-key", ANALYSIS_LLM_MODEL))
+        analyze(JOB, TURNS, OpenRouterAnalysisModel("test-key", ANALYSIS_LLM_MODEL))
 
     request.assert_called_once()
 
@@ -279,4 +278,9 @@ def test_provider_selection_defaults_to_mock_and_requires_key_for_real_mode(tmp_
     monkeypatch.setenv("USE_MOCK_LLM", "false")
     monkeypatch.delenv("LLM_API_KEY", raising=False)
     with pytest.raises(ValueError, match="LLM_API_KEY"):
+        create_analysis_model()
+
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setattr(llm, "ANALYSIS_LLM_MODEL", ANALYSIS_LLM_MODEL.removesuffix(":free"))
+    with pytest.raises(ValueError, match="must be an OpenRouter :free variant"):
         create_analysis_model()
