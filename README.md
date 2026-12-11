@@ -10,7 +10,7 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 
 **Milestone 5 is implemented and verified locally in mock provider mode.** New results include up to three evidence-backed questions with a rationale. The Session API reuses jobs or saved transcripts on repeat submission. Session owners can save verified quotes as bookmarks with private notes. The next task is demonstrating this flow in Requestly.
 
-**Milestone 6 is in progress.** The API and all three workers can export connected OpenTelemetry spans to the console or to New Relic over OTLP/HTTP. The Analysis Worker records queue timing, and submission spans distinguish transcript reuse and analyzed-result reuse. Local broker and clock tests previously verified queue wait against job status. The local `cProfile` comparison verified improved playback URL assembly with identical output. The next tasks are running the updated local tests and verifying the traces in New Relic against the Compose workflow.
+**Milestone 6 is in progress.** New Relic shows a completed rehearsal job spanning the API and all three workers, including a 5,391 ms analysis queue wait. The live rehearsal verified both cache hits in local spans. Viewing the repeat-submission cache span in New Relic is the remaining telemetry check for the video. The local `cProfile` comparison verified improved playback URL assembly with identical output.
 
 | Step | Scope | Status |
 |---|---|---|
@@ -38,7 +38,8 @@ A Python backend for submitting therapy sessions, tracking processing, and revie
 | 21 | Propagate trace context and link role confirmation to the original job. | Implemented. Local tests verify parent spans across all four services, role confirmation after an API restart, and retry compatibility. Compose verification of propagation is pending. |
 | 22 | Record analysis queue timing and verify the trace against job status. | Implemented and verified locally with a simulated broker and clock. The opt-in Compose test checks the measured wait and trace against the completed job. Live verification is pending. |
 | 23 | Compare a local Python processing change with cProfile. | Verified locally. Reusing playback URLs halved URL-building calls on the synthetic transcript, reduced the measured runtime, and preserved byte-identical output. |
-| 24 | Export traces to New Relic and record transcript and analysis cache hits. | Implemented. Updated local tests and live New Relic verification are pending. |
+| 24 | Export traces to New Relic and record transcript and analysis cache hits. | Verified a full job trace in New Relic EU, with all four services and a 5,391 ms queue wait. Both cache hits were verified in local spans. New Relic visibility of the repeat-submission cache span is pending. |
+| 25 | Rehearse the recording workflow on a fresh media excerpt. | Passed against the live local stack using synthetic audio, Deepgram, and Muse Ember. Verified both cache hits locally, WAV playback, owner isolation, and persistence across Compose restart. Confirmed all job stages in New Relic in a later rehearsal. The two-session topic search remains to be checked. |
 
 ## Current capabilities
 
@@ -303,7 +304,7 @@ The [transcription job handler](transcription_worker/jobs.py) reports `transcrib
 
 The [transcription consumer](transcription_worker/__main__.py) rejects malformed deliveries and allows three attempts for processing failures. Exhausted Deepgram failures include a reason such as request rejection with the HTTP status code, connection failure, or an invalid response. It acknowledges a delivery after RabbitMQ confirms its replacement or final event. An unconfirmed event at the attempt limit leaves the delivery unacknowledged for redelivery.
 
-The local suite passed 136 tests with live infrastructure checks excluded, including remote exporter wiring with a test exporter, cache spans, and queue timing. The standalone media-to-playback test also checks span parentage across all four services and role confirmation after an API restart. The opt-in Compose check for trace timing and live New Relic export still need verification.
+The local suite passed 138 tests with live infrastructure checks excluded, including remote exporter wiring with a test exporter, cache spans, queue timing, and the recording rehearsal script. The standalone media-to-playback test also checks span parentage across all four services and role confirmation after an API restart. A live rehearsal confirmed the full job trace in New Relic EU. The dedicated opt-in Compose test for trace timing still awaits a run.
 
 A live Deepgram smoke test used a 42.7-second synthetic dialogue submitted through Requestly. The transcript returned six turns with ordered timestamps and two speaker labels, and the job reached `waiting_role_confirmation`. Deepgram grouped the first exchange under one speaker label. The later exchanges distinguished the two voices, so speaker boundaries should be reviewed before analysis.
 
@@ -336,6 +337,25 @@ Enable both `SESSION_TRACE_CONSOLE=true` and `WORKER_TRACE_CONSOLE=true` to foll
 ### New Relic trace export
 
 Set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` and `OTEL_EXPORTER_OTLP_TRACES_HEADERS` in the Git-ignored `.env` and apply the settings with `docker compose up --build -d`. The endpoint includes `/v1/traces`. US accounts use `https://otlp.nr-data.net/v1/traces` and EU accounts use `https://otlp.eu01.nr-data.net/v1/traces`. Set the header value to `api-key=<ingest-license-key>` with the key for the same account. Compose passes the settings to the API and all three workers. The SDK sends spans in batches and console export can be enabled simultaneously. An empty endpoint disables remote export. [New Relic OTLP endpoint](https://docs.newrelic.com/docs/opentelemetry/best-practices/opentelemetry-otlp/)
+
+### Rehearse the video demonstration
+
+Start the stack with console trace export enabled and set both test user tokens and the clip signing key in `.env`. Use a fresh pre-cut rehearsal clip with two speakers. Save the clip intended for recording for its first submission during the video. The rehearsal uses the provider settings currently loaded into Compose.
+
+```bash
+SESSION_TRACE_CONSOLE=true WORKER_TRACE_CONSOLE=true docker compose up -d --wait
+python -m scripts.rehearse_demo "/path/to/rehearsal.wav" --restart-stack
+```
+
+The [rehearsal script](scripts/rehearse_demo.py) pauses the Analysis Worker, uploads the clip, and prompts for the client label. Use `--client-speaker "Speaker 1"` if you have already checked the labels for this clip. The script resumes the worker, checks citations and signed WAV playback, saves a bookmark, and checks for two `404` responses as the second user. It repeats the upload to check both cache hits and prints the original and repeat trace IDs from console export. Open those IDs in New Relic to verify remote visibility.
+
+The live rehearsal used a fresh 51.7-second synthetic dialogue. Deepgram produced two speaker labels, the Analysis Worker finished the same job with four distinct playable quotes, and the local trace recorded a 5,593 ms queue wait after role confirmation. The repeat submission reused both stored artifacts. The job, result, bookmark, and signed WAV playback passed the Compose restart check, along with owner isolation.
+
+A second rehearsal kept Compose running. The local Analysis Worker log recorded the `analyzing` span under the original trace as a child of `confirm_roles`, with a 5,448 ms queue wait. The span was absent from the New Relic query. The running worker had the EU endpoint and license header configured, and its logs contained no export error for the run. A synthetic consumer span sent from the Analysis Worker container through the same exporter configuration received HTTP `200` with zero rejected spans. The exact reason the rehearsal span is missing remains unconfirmed.
+
+A later live rehearsal confirmed media processing, transcription, role confirmation, analysis, quote clipping, and completion under one trace ID in New Relic EU. The `analysis-worker` span recorded `job.queue_wait_ms = 5391`, matching the local console span.
+
+With `--restart-stack`, the script restarts the Compose project with its named volumes and checks that the job, result, bookmark, WAV, and access controls persist. Omit the flag to keep the stack running throughout the rehearsal. To also check topic search against two already completed sessions, add `--topic "work" --topic-job JOB_1 --topic-job JOB_2`. For recording, present the requests in Requestly and compare your own reading of two exchanges with the model output.
 
 ### Profile local analysis
 
